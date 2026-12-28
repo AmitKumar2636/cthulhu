@@ -136,39 +136,44 @@ func (worker *Worker) trialRetainedCursors(cursor **DocumentCursor, loadEpoch ui
 
 // warmDocument captures and syncs the focused document so the first
 // navigation key afterwards is warm. It returns the cursor to keep as the
-// active document; failures (including focus in browser chrome) keep the
-// previous cursor and stay silent.
-func (worker *Worker) warmDocument(ctx context.Context, cursor *DocumentCursor, loadEpoch uint64) *DocumentCursor {
+// active document and whether warming succeeded; failures (including
+// focus in browser chrome) keep the previous cursor and stay silent.
+// Without force, a retained cursor that still syncs is enough and no
+// capture runs. With force (background refresh), a capture always runs
+// within budget so churned views are actually replaced. Warm-up is
+// speculative: never let it occupy the provider thread for the full
+// interactive capture budget on an unresponsive document.
+func (worker *Worker) warmDocument(ctx context.Context, cursor *DocumentCursor, loadEpoch uint64, budget time.Duration, force bool) (*DocumentCursor, bool) {
 	focus := worker.focus()
 	if !focus.Valid() {
-		return cursor
+		return cursor, false
 	}
-	candidates := worker.retainedCursorsExcept(cursor, loadEpoch)
-	if cursor != nil {
-		candidates = append([]*DocumentCursor{cursor}, candidates...)
-	}
-	for _, candidate := range candidates {
-		if _, err := candidate.SyncFocus(ctx, focus); err == nil {
-			worker.touchDocumentCursor(candidate.tree)
-			return candidate
+	if !force {
+		candidates := worker.retainedCursorsExcept(cursor, loadEpoch)
+		if cursor != nil {
+			candidates = append([]*DocumentCursor{cursor}, candidates...)
+		}
+		for _, candidate := range candidates {
+			if _, err := candidate.SyncFocus(ctx, focus); err == nil {
+				worker.touchDocumentCursor(candidate.tree)
+				return candidate, true
+			}
 		}
 	}
-	// Warm-up is speculative: never let it occupy the provider thread for
-	// the full interactive capture budget on an unresponsive document.
-	warmContext, cancel := context.WithTimeout(ctx, 3*time.Second)
+	warmContext, cancel := context.WithTimeout(ctx, budget)
 	defer cancel()
 	tree, _, err := worker.captureDocumentForMove(warmContext, cursor, focus)
 	if err != nil || tree == nil {
-		return cursor
+		return cursor, false
 	}
 	warm, _, err := worker.cursorForTree(tree, loadEpoch)
 	if err != nil {
-		return cursor
+		return cursor, false
 	}
 	if _, err := warm.SyncFocus(ctx, focus); err != nil {
-		return cursor
+		return cursor, false
 	}
-	return warm
+	return warm, true
 }
 
 // captureDocumentForMove captures through the focus anchor. When the page

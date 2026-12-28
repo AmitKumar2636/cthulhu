@@ -6,10 +6,14 @@ package atspi
 
 /*
 #include <atspi/atspi.h>
+#include <stdlib.h>
 */
 import "C"
 
-import "context"
+import (
+	"context"
+	"unsafe"
+)
 
 // Capture only single-character embedded children. Chromium's ordinary text
 // descendants share their parent's offset domain and need no extra ranges.
@@ -26,16 +30,67 @@ func nativeTextChildren(ctx context.Context, source *C.AtspiAccessible, count in
 	}
 	defer C.g_object_unref(C.gpointer(hypertext))
 	links := int(C.atspi_hypertext_get_n_links(hypertext, nil))
-	if links <= 0 || links != len(children) {
+	if links <= 0 || links > len(children) {
 		return nil
+	}
+	// Chromium/Electron include static text leaf children alongside embedded
+	// objects while hypertext only indexes embedded-object placeholders.
+	// Filter out verified static text leaves before matching link targets.
+	allowed := children
+	if links < len(children) {
+		infos := make([]EmbeddedChildInfo, 0, len(children))
+		for index, id := range children {
+			if ctx.Err() != nil {
+				return nil
+			}
+			info := EmbeddedChildInfo{ID: id}
+			child := C.atspi_accessible_get_child_at_index(source, C.gint(index), nil)
+			if child == nil {
+				info.Gone = true
+				infos = append(infos, info)
+				continue
+			}
+			childID := nativeObjectID(child)
+			if !childID.Valid() || childID != id {
+				C.g_object_unref(C.gpointer(child))
+				return nil
+			}
+			roleName := C.atspi_accessible_get_role_name(child, nil)
+			if roleName != nil {
+				info.Role = C.GoString(roleName)
+				C.g_free(C.gpointer(roleName))
+			}
+			info.ChildCount = int(C.atspi_accessible_get_child_count(child, nil))
+			if info.Role == "static" && info.ChildCount == 0 {
+				var attrErr *C.GError
+				attrs := C.atspi_accessible_get_attributes(child, &attrErr)
+				if attrErr != nil {
+					C.g_error_free(attrErr)
+				}
+				if attrs != nil {
+					key := C.CString("tag")
+					if tag := C.g_hash_table_lookup(attrs, C.gconstpointer(key)); tag != nil {
+						info.Tag = C.GoString((*C.char)(tag))
+					}
+					C.free(unsafe.Pointer(key))
+					C.g_hash_table_unref(attrs)
+				}
+			}
+			C.g_object_unref(C.gpointer(child))
+			infos = append(infos, info)
+		}
+		allowed = EmbeddedChildren(infos, links)
+		if len(allowed) != links {
+			return nil
+		}
 	}
 	text := C.atspi_accessible_get_text_iface(source)
 	if text == nil {
 		return nil
 	}
 	defer C.g_object_unref(C.gpointer(text))
-	known := make(map[ObjectID]bool, len(children))
-	for _, child := range children {
+	known := make(map[ObjectID]bool, len(allowed))
+	for _, child := range allowed {
 		known[child] = true
 	}
 	var result []TextChild

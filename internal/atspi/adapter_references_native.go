@@ -45,7 +45,10 @@ func (adapter *Adapter) captureDesktop(ctx context.Context, reviewFocus ObjectID
 		}
 		// Retain this bounded capture for narrow OCR geometry queries too.
 		retained := make(map[ObjectID]*C.AtspiAccessible)
-		rootID, nodes, err := captureNativeTree(ctx, root, "", true, documentText, retained, cache)
+		// A partial prefix is installed like any capture; its truncated
+		// frontier carries ChildrenUnavailable, which document views
+		// surface as Complete=false.
+		rootID, nodes, _, err := captureNativeTree(ctx, root, "", true, documentText, retained, cache)
 		var tree *AccessibleTree
 		if err == nil {
 			tree, err = adapter.installCapturedTree(rootID, nodes, true, documentText)
@@ -56,6 +59,8 @@ func (adapter *Adapter) captureDesktop(ctx context.Context, reviewFocus ObjectID
 			}
 			return nil, err
 		}
+		adapter.SeedMirrorFromTree(tree)
+		adapter.scheduleBusCacheWarm(rootID.BusName)
 		adapter.clearNativeDocument()
 		adapter.nativeDocument = retained
 		return tree, nil
@@ -97,7 +102,7 @@ func (adapter *Adapter) captureDesktop(ctx context.Context, reviewFocus ObjectID
 			}
 		}
 	}
-	root, nodes, err := captureNativeTree(ctx, rootSource, reviewFocus.BusName, document, documentText, retained, cache)
+	root, nodes, _, err := captureNativeTree(ctx, rootSource, reviewFocus.BusName, document, documentText, retained, cache)
 	if err != nil {
 		for _, source := range retained {
 			C.g_object_unref(C.gpointer(source))

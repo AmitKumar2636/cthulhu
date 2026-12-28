@@ -87,14 +87,19 @@ type nativeTreeCache struct {
 // captureNativeTree copies the desktop or, when reviewBusName is set, just the
 // focused application's subtree. The latter keeps flat review independent of
 // unrelated AT-SPI providers that can be slow or transiently unavailable.
-func captureNativeTree(ctx context.Context, root *C.AtspiAccessible, reviewBusName string, document, documentText bool, retained map[ObjectID]*C.AtspiAccessible, cache nativeTreeCache) (ObjectID, []TreeNode, error) {
+// The boolean result reports a partial capture: the context expired
+// mid-walk on a document-semantics capture, and the returned nodes are
+// the truncated prefix (see partialTreeNodes) installed instead of an
+// error so navigation inside the prefix can proceed while later
+// captures complete the document. Other captures stay all-or-nothing.
+func captureNativeTree(ctx context.Context, root *C.AtspiAccessible, reviewBusName string, document, documentText bool, retained map[ObjectID]*C.AtspiAccessible, cache nativeTreeCache) (ObjectID, []TreeNode, bool, error) {
 	trace := captureDiagnosticsFrom(ctx)
 	trace.beginStage("tree-setup", ObjectID{}, "")
 	reviewOnly := !document && reviewBusName != ""
 	rootID := nativeObjectID(root)
 	if !rootID.Valid() {
 		C.g_object_unref(C.gpointer(root))
-		return ObjectID{}, nil, fmt.Errorf("%w: native root identity is invalid", ErrInvalidTree)
+		return ObjectID{}, nil, false, fmt.Errorf("%w: native root identity is invalid", ErrInvalidTree)
 	}
 	type pendingNode struct {
 		source      *C.AtspiAccessible
@@ -115,11 +120,22 @@ func captureNativeTree(ctx context.Context, root *C.AtspiAccessible, reviewBusNa
 			C.g_object_unref(C.gpointer(item.source))
 		}
 	}
+	// partialOK gates prefix publication to whole-document semantics
+	// captures; flat review and document-text captures stay atomic.
+	partialOK := document && !documentText
+	timeoutReturn := func(err error) (ObjectID, []TreeNode, bool, error) {
+		releasePending()
+		if partialOK && len(nodes) > 0 {
+			if partial, changed := partialTreeNodes(nodes); changed {
+				return rootID, partial, true, nil
+			}
+		}
+		return ObjectID{}, nil, false, err
+	}
 
 	for len(pending) != 0 {
 		if err := ctx.Err(); err != nil {
-			releasePending()
-			return ObjectID{}, nil, err
+			return timeoutReturn(err)
 		}
 		last := len(pending) - 1
 		item := pending[last]
@@ -179,7 +195,7 @@ func captureNativeTree(ctx context.Context, root *C.AtspiAccessible, reviewBusNa
 			}
 			C.g_object_unref(C.gpointer(source))
 			releasePending()
-			return ObjectID{}, nil, fmt.Errorf("%w: bus %q path %q", ErrDeadObject, snapshot.BusName, snapshot.Path)
+			return ObjectID{}, nil, false, fmt.Errorf("%w: bus %q path %q", ErrDeadObject, snapshot.BusName, snapshot.Path)
 		}
 		if retained != nil {
 			retained[snapshot.ID()] = (*C.AtspiAccessible)(C.g_object_ref(C.gpointer(source)))
@@ -194,7 +210,7 @@ func captureNativeTree(ctx context.Context, root *C.AtspiAccessible, reviewBusNa
 		if geometryErr != nil {
 			C.g_object_unref(C.gpointer(source))
 			releasePending()
-			return ObjectID{}, nil, geometryErr
+			return ObjectID{}, nil, false, geometryErr
 		}
 
 		clip, clipped := item.clip, item.clipped
@@ -225,7 +241,7 @@ func captureNativeTree(ctx context.Context, root *C.AtspiAccessible, reviewBusNa
 				if textErr != nil {
 					C.g_object_unref(C.gpointer(source))
 					releasePending()
-					return ObjectID{}, nil, textErr
+					return ObjectID{}, nil, false, textErr
 				}
 			}
 			size := 0
@@ -275,7 +291,7 @@ func captureNativeTree(ctx context.Context, root *C.AtspiAccessible, reviewBusNa
 			if tableErr != nil {
 				C.g_object_unref(C.gpointer(source))
 				releasePending()
-				return ObjectID{}, nil, fmt.Errorf("%w (bus %q path %q role %q)", tableErr, snapshot.BusName, snapshot.Path, snapshot.Role)
+				return ObjectID{}, nil, false, fmt.Errorf("%w (bus %q path %q role %q)", tableErr, snapshot.BusName, snapshot.Path, snapshot.Role)
 			}
 			// The pending stack takes its own reference to each admitted cell.
 			defer func(children []*C.AtspiAccessible) {
@@ -301,7 +317,7 @@ func captureNativeTree(ctx context.Context, root *C.AtspiAccessible, reviewBusNa
 			if !reviewOnly || item.parentIndex < 0 || ctx.Err() != nil {
 				C.g_object_unref(C.gpointer(source))
 				releasePending()
-				return ObjectID{}, nil, err
+				return ObjectID{}, nil, false, err
 			}
 			childCount, childrenUnavailable = 0, true
 		}
@@ -311,14 +327,14 @@ func captureNativeTree(ctx context.Context, root *C.AtspiAccessible, reviewBusNa
 			} else {
 				C.g_object_unref(C.gpointer(source))
 				releasePending()
-				return ObjectID{}, nil, fmt.Errorf("query AT-SPI child count: negative result (bus %q path %q role %q captured_nodes %d)",
+				return ObjectID{}, nil, false, fmt.Errorf("query AT-SPI child count: negative result (bus %q path %q role %q captured_nodes %d)",
 					snapshot.BusName, snapshot.Path, snapshot.Role, len(nodes))
 			}
 		}
 		if reviewBusName == "" && len(scheduled)+childCount > maxTreeNodes {
 			C.g_object_unref(C.gpointer(source))
 			releasePending()
-			return ObjectID{}, nil, fmt.Errorf("%w: native tree exceeds limit %d", ErrInvalidTree, maxTreeNodes)
+			return ObjectID{}, nil, false, fmt.Errorf("%w: native tree exceeds limit %d", ErrInvalidTree, maxTreeNodes)
 		}
 
 		trace.beginStage("child-enumeration", snapshot.ID(), snapshot.Role)
@@ -326,8 +342,7 @@ func captureNativeTree(ctx context.Context, root *C.AtspiAccessible, reviewBusNa
 		for index := 0; index < childCount; index++ {
 			if err := ctx.Err(); err != nil {
 				C.g_object_unref(C.gpointer(source))
-				releasePending()
-				return ObjectID{}, nil, err
+				return timeoutReturn(err)
 			}
 			var childError *C.GError
 			var child *C.AtspiAccessible
@@ -350,7 +365,7 @@ func captureNativeTree(ctx context.Context, root *C.AtspiAccessible, reviewBusNa
 				}
 				C.g_object_unref(C.gpointer(source))
 				releasePending()
-				return ObjectID{}, nil, err
+				return ObjectID{}, nil, false, err
 			}
 			if child == nil {
 				// Child lists can change between the count and lookup calls. Match
@@ -364,7 +379,7 @@ func captureNativeTree(ctx context.Context, root *C.AtspiAccessible, reviewBusNa
 				C.g_object_unref(C.gpointer(child))
 				C.g_object_unref(C.gpointer(source))
 				releasePending()
-				return ObjectID{}, nil, fmt.Errorf("%w: native child identity is invalid", ErrInvalidTree)
+				return ObjectID{}, nil, false, fmt.Errorf("%w: native child identity is invalid", ErrInvalidTree)
 			}
 			if reviewBusName != "" && childID.BusName != reviewBusName {
 				C.g_object_unref(C.gpointer(child))
@@ -374,7 +389,7 @@ func captureNativeTree(ctx context.Context, root *C.AtspiAccessible, reviewBusNa
 				C.g_object_unref(C.gpointer(child))
 				C.g_object_unref(C.gpointer(source))
 				releasePending()
-				return ObjectID{}, nil, fmt.Errorf("%w: native tree exceeds limit %d", ErrInvalidTree, maxTreeNodes)
+				return ObjectID{}, nil, false, fmt.Errorf("%w: native tree exceeds limit %d", ErrInvalidTree, maxTreeNodes)
 			}
 			if !admitNativeChild(scheduled, childID) {
 				// Chromium can transiently expose the same accessible through more
@@ -396,7 +411,7 @@ func captureNativeTree(ctx context.Context, root *C.AtspiAccessible, reviewBusNa
 		trace.progress(snapshot.Role, len(nodes), len(pending), textBytes)
 		C.g_object_unref(C.gpointer(source))
 	}
-	return rootID, nodes, nil
+	return rootID, nodes, false, nil
 }
 
 //export cthulhuAtspiTreeCaptureCallback
@@ -578,6 +593,7 @@ func (adapter *Adapter) invalidateTreeEventWithPolicy(eventType string, detail1 
 	if eventType == DefunctStateEvent && detail1 == 0 {
 		return
 	}
+	adapter.recordMirrorEvent(eventType, detail1, sourceID, childID)
 	if eventType != CaretEvent {
 		// Background providers cannot change the owned document's text lines.
 		for id := range adapter.documentLineCache {

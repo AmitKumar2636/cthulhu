@@ -80,6 +80,38 @@ type treeEntry struct {
 	generation          uint64
 }
 
+// partialTreeNodes truncates a capture interrupted mid-walk into a valid
+// rooted tree: child edges pointing at nodes the walk never reached are
+// dropped and their parents marked ChildrenUnavailable, so the result
+// passes validateTree while honestly reporting its incompleteness. The
+// second result reports whether anything was actually truncated.
+func partialTreeNodes(nodes []TreeNode) ([]TreeNode, bool) {
+	if len(nodes) == 0 {
+		return nil, false
+	}
+	present := make(map[ObjectID]struct{}, len(nodes))
+	for _, node := range nodes {
+		present[node.Snapshot.ID()] = struct{}{}
+	}
+	changed := false
+	out := make([]TreeNode, len(nodes))
+	for i, node := range nodes {
+		filtered := make([]ObjectID, 0, len(node.Children))
+		for _, child := range node.Children {
+			if _, ok := present[child]; ok {
+				filtered = append(filtered, child)
+			}
+		}
+		if len(filtered) != len(node.Children) {
+			node.Children = filtered
+			node.ChildrenUnavailable = true
+			changed = true
+		}
+		out[i] = node
+	}
+	return out, changed
+}
+
 // AccessibleTree owns a validated accessibility tree. It contains no native
 // references and supports concurrent readers while events replace or
 // invalidate cached objects.
@@ -130,7 +162,7 @@ func (tree *AccessibleTree) Replace(root ObjectID, nodes []TreeNode) error {
 	tree.root = root
 	tree.nodes = next
 	tree.revision++
-	tree.documents = nil
+	tree.documents = tree.retainedDocumentsLocked()
 	return nil
 }
 

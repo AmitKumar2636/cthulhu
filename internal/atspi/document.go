@@ -99,7 +99,13 @@ type DocumentNode struct {
 type DocumentSnapshot struct {
 	Context DocumentContext
 	Nodes   []DocumentNode
-	data    *documentData
+	// Complete is false for a partial capture prefix: some subtree in
+	// this snapshot arrived with an unavailable child list, so absence
+	// of an element here proves nothing about the full document.
+	// Consumers that search the whole document must treat a miss as
+	// "recapture", never as "not present".
+	Complete bool
+	data     *documentData
 }
 
 // Document copies the top-level document, including embedded documents but
@@ -136,10 +142,12 @@ func (tree *AccessibleTree) DocumentView(ctx context.Context, reference ObjectRe
 	return view, nil
 }
 
-// NavigationDocument shares immutable document data until Replace or removal
-// changes the tree. Callers must not modify Nodes or their nested slices. Dirty
-// entries remain in the view: navigation validates the path it actually uses
-// with ValidateDocumentRange rather than recapturing unrelated page updates.
+// NavigationDocument shares immutable document data until Replace changes
+// that document's subtree or removal retires it; a Replace that leaves the
+// subtree identical retains the view (see retainedDocumentsLocked).
+// Callers must not modify Nodes or their nested slices. Dirty entries
+// remain in the view: navigation validates the path it actually uses with
+// ValidateDocumentRange rather than recapturing unrelated page updates.
 func (tree *AccessibleTree) NavigationDocument(ctx context.Context, reference ObjectReference) (DocumentSnapshot, error) {
 	tree.mu.Lock()
 	defer tree.mu.Unlock()
@@ -155,13 +163,14 @@ func (tree *AccessibleTree) navigationDocumentLocked(ctx context.Context, refere
 		return DocumentSnapshot{}, err
 	}
 	if data := tree.documents[owner.TopLevel.ID()]; data != nil {
-		return DocumentSnapshot{Context: owner, Nodes: data.nodes, data: data}, nil
+		return DocumentSnapshot{Context: owner, Nodes: data.nodes, Complete: data.complete, data: data}, nil
 	}
 	capacity := 128
 	if owner.TopLevel.ID() == tree.root {
 		capacity = len(tree.nodes)
 	}
-	result := DocumentSnapshot{Context: owner, Nodes: make([]DocumentNode, 0, capacity)}
+	result := DocumentSnapshot{Context: owner, Nodes: make([]DocumentNode, 0, capacity), Complete: true}
+	clean := true
 	type pendingNode struct {
 		id     ObjectID
 		hidden bool
@@ -177,6 +186,16 @@ func (tree *AccessibleTree) navigationDocumentLocked(ctx context.Context, refere
 		entry, present := tree.nodes[next.id]
 		if !present {
 			return DocumentSnapshot{}, ErrIncompleteTree
+		}
+		// A snapshot built from entirely clean entries is validated at
+		// this revision by construction; any later write or invalidation
+		// advances tree.revision and revokes that, exactly as DocumentView
+		// records after its full validation pass.
+		if entry.snapshotInvalid || entry.childrenInvalid || entry.textInvalid || entry.geometryInvalid {
+			clean = false
+		}
+		if entry.childrenUnavailable {
+			result.Complete = false
 		}
 		hidden := next.hidden || entry.geometry.VisibilityKnown && !entry.geometry.Visible
 		parentEditable := false
@@ -198,6 +217,10 @@ func (tree *AccessibleTree) navigationDocumentLocked(ctx context.Context, refere
 		}
 	}
 	result.data = newDocumentData(result.Nodes)
+	result.data.complete = result.Complete
+	if clean {
+		result.data.validated, result.data.validRevision = true, tree.revision
+	}
 	populateDocumentRows(&result)
 	if tree.documents == nil {
 		tree.documents = make(map[ObjectID]*documentData)

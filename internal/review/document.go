@@ -20,6 +20,7 @@ package review
 import (
 	"context"
 	"errors"
+	"sort"
 	"strings"
 	"sync"
 
@@ -101,6 +102,17 @@ type DocumentCursor struct {
 	caretRanges   []caretRange
 	caretLookup   *caretRangeLookup
 	lineOwners    map[int]atspi.ObjectID
+	// targetCache indexes structural-match node positions for one shared
+	// snapshot identity (see documentTargetIndices). It is only a search
+	// accelerator: Move still validates every traversed range against the
+	// live tree before skipping or committing to a candidate.
+	targetDocument atspi.DocumentSnapshot
+	targetIndices  map[documentTargetKey][]int
+}
+
+type documentTargetKey struct {
+	target DocumentTarget
+	level  int
 }
 
 // rebindPlace keeps the selected target after a semantic refresh retires its
@@ -452,38 +464,109 @@ func (cursor *DocumentCursor) Move(ctx context.Context, target DocumentTarget, l
 		rememberTextParent(doc, place)
 		return DocumentMoveResult{Position: documentPosition(doc, *place), Moved: true, Wrapped: wrapped}, nil
 	}
-	step := 1
+	// Search the cached structural index for this snapshot, then validate
+	// the traversed range in bulk. Validation still covers every node that
+	// would be skipped, including nonmatches and hidden nodes: a dirty
+	// candidate must be refreshed before it can be skipped safely, and a
+	// dirty error returns for the caller's recapture retry as before.
+	candidates := cursor.documentTargetIndices(doc, target, level)
 	if backwards {
-		step = -1
+		return cursor.moveToDocumentCandidate(ctx, doc, commit, candidates, index, place, true)
 	}
-	// Validate every traversed node, including nonmatches and hidden nodes: a
-	// dirty candidate must be refreshed before it can be skipped safely.
-	for i := index + step; i >= 0 && i < len(doc.Nodes); i += step {
-		if err := cursor.tree.ValidateDocumentRange(ctx, doc, i-step, i); err != nil {
+	return cursor.moveToDocumentCandidate(ctx, doc, commit, candidates, index, place, false)
+}
+
+// moveToDocumentCandidate commits to the next indexed match in the search
+// direction from index, wrapping once to the opposite end. Validation
+// mirrors the former per-step scan exactly: crossed pairs validate as one
+// bulk range (child order required), while the wrapped portion validates
+// node by node without that requirement, and the skipped tail/head is
+// validated even when the eventual match lies in the wrapped portion.
+func (cursor *DocumentCursor) moveToDocumentCandidate(ctx context.Context, doc atspi.DocumentSnapshot, commit func(int, bool) (DocumentMoveResult, error), candidates []int, index int, place *documentPlace, backwards bool) (DocumentMoveResult, error) {
+	validateSingles := func(from, to, step int) error {
+		for i := from; ; i += step {
+			if err := cursor.tree.ValidateDocumentRange(ctx, doc, i, i); err != nil {
+				return err
+			}
+			if i == to {
+				return nil
+			}
+		}
+	}
+	if !backwards {
+		if at := sort.SearchInts(candidates, index+1); at < len(candidates) {
+			if err := cursor.tree.ValidateDocumentRange(ctx, doc, index, candidates[at]); err != nil {
+				return DocumentMoveResult{}, err
+			}
+			return commit(candidates[at], false)
+		}
+		if err := cursor.tree.ValidateDocumentRange(ctx, doc, index, len(doc.Nodes)-1); err != nil {
 			return DocumentMoveResult{}, err
 		}
-		node := doc.Nodes[i]
-		if !node.Hidden && documentTargetMatches(target, node, level) {
-			return commit(i, false)
+		if len(candidates) > 0 && candidates[0] <= index {
+			if err := validateSingles(0, candidates[0], 1); err != nil {
+				return DocumentMoveResult{}, err
+			}
+			return commit(candidates[0], true)
 		}
-	}
-	start, end := 0, index
-	if backwards {
-		start, end = len(doc.Nodes)-1, index
-	}
-	for i := start; ; i += step {
-		if err := cursor.tree.ValidateDocumentRange(ctx, doc, i, i); err != nil {
+		// No match anywhere: the former scan validated the whole document
+		// before reporting no movement, so a dirty page still errors (and
+		// the worker recaptures) instead of silently reporting empty.
+		if err := validateSingles(0, index, 1); err != nil {
 			return DocumentMoveResult{}, err
 		}
-		node := doc.Nodes[i]
-		if !node.Hidden && documentTargetMatches(target, node, level) {
-			return commit(i, true)
+	} else {
+		if at := sort.SearchInts(candidates, index); at > 0 {
+			candidate := candidates[at-1]
+			if err := cursor.tree.ValidateDocumentRange(ctx, doc, candidate, index); err != nil {
+				return DocumentMoveResult{}, err
+			}
+			return commit(candidate, false)
 		}
-		if i == end {
-			break
+		if err := cursor.tree.ValidateDocumentRange(ctx, doc, 0, index); err != nil {
+			return DocumentMoveResult{}, err
 		}
+		if len(candidates) > 0 && candidates[len(candidates)-1] >= index {
+			candidate := candidates[len(candidates)-1]
+			if err := validateSingles(len(doc.Nodes)-1, candidate, -1); err != nil {
+				return DocumentMoveResult{}, err
+			}
+			return commit(candidate, true)
+		}
+		if err := validateSingles(len(doc.Nodes)-1, index, -1); err != nil {
+			return DocumentMoveResult{}, err
+		}
+	}
+	// No match in the captured prefix. On a complete document that is a
+	// genuine no-move; on a partial capture the match may simply not
+	// have been captured yet, so report instability and let the caller
+	// recapture instead of wrapping or declaring absence.
+	if !doc.Complete {
+		return DocumentMoveResult{}, atspi.ErrIncompleteTree
 	}
 	return DocumentMoveResult{Position: documentPosition(doc, *place)}, nil
+}
+
+// documentTargetIndices returns the non-hidden node indices matching one
+// structural target in tree order, computed once per shared snapshot
+// identity and reused across repeated moves. Callers hold cursor.mu.
+func (cursor *DocumentCursor) documentTargetIndices(doc atspi.DocumentSnapshot, target DocumentTarget, level int) []int {
+	if !cursor.targetDocument.SameContent(doc) {
+		cursor.targetDocument = doc
+		cursor.targetIndices = make(map[documentTargetKey][]int)
+	}
+	key := documentTargetKey{target: target, level: level}
+	if indices, ok := cursor.targetIndices[key]; ok {
+		return indices
+	}
+	var indices []int
+	for index, node := range doc.Nodes {
+		if !node.Hidden && documentTargetMatches(target, node, level) {
+			indices = append(indices, index)
+		}
+	}
+	cursor.targetIndices[key] = indices
+	return indices
 }
 
 func validDocumentTarget(target DocumentTarget) bool {

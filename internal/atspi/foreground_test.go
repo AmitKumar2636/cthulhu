@@ -131,6 +131,36 @@ func TestForegroundReparentedFrameCorrelation(t *testing.T) {
 	}
 }
 
+func TestForegroundHiDPIScaledOriginCorrelation(t *testing.T) {
+	// Observed on 4K MATE Xorg (scale=2): AT-SPI reports logical bounds
+	// (301, 197, 658, 517) matching X11 outer bounds (602, 394, 1316, 1034).
+	terminal := xorg.Foreground{Known: true, Window: 44040198, PID: 38624,
+		X: 604, Y: 456, Width: 1312, Height: 970,
+		OuterX: 602, OuterY: 394, OuterWidth: 1316, OuterHeight: 1034}
+	browser := xorg.Foreground{Known: true, Window: 44040200, PID: 39000,
+		X: 1920, Y: 48, Width: 961, Height: 1032,
+		OuterX: 1920, OuterY: 48, OuterWidth: 961, OuterHeight: 1032}
+	for _, test := range []struct {
+		name   string
+		client xorg.Foreground
+		pid    int
+		bounds Rectangle
+		want   bool
+	}{
+		{"mate-terminal 2x outer bounds", terminal, 38624, Rectangle{301, 197, 658, 517}, true},
+		{"mate-terminal 2x shifted window", terminal, 38624, Rectangle{320, 197, 658, 517}, false},
+		{"mate-terminal 2x smaller dialog", terminal, 38624, Rectangle{301, 197, 300, 250}, false},
+		{"odd physical width on right half", browser, 39000, Rectangle{960, 24, 480, 516}, true},
+		{"unscaled shifted by 1px", browser, 39000, Rectangle{1921, 48, 961, 1032}, false},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			if got := foregroundWindowMatches(test.client, test.pid, test.bounds); got != test.want {
+				t.Fatalf("match = %v, want %v", got, test.want)
+			}
+		})
+	}
+}
+
 func TestPreferencesForegroundIdentity(t *testing.T) {
 	// Slint/i3 reports GTK's frame and the X11 client with different borders.
 	client := xorg.Foreground{Known: true, Window: 45, PID: 123,

@@ -33,6 +33,14 @@ type TreeCapturer interface {
 	CaptureDocumentText(context.Context, atspi.ObjectID) (*atspi.AccessibleTree, error)
 }
 
+// invalidationCounter is an optional TreeCapturer capability: a monotonic
+// count of tree invalidations since startup. The worker's background
+// document refresh uses it to notice page churn while focus stays put;
+// capturers without it simply never trigger background refreshes.
+type invalidationCounter interface {
+	TreeInvalidations() uint64
+}
+
 // Fresh providers cannot reuse text from a previous review command.
 type FreshReviewWindowCapturer interface{ FreshReviewWindow(atspi.ObjectID) bool }
 

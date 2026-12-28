@@ -81,10 +81,13 @@ func (player NativePlayer) Play(ctx context.Context, data []byte, volume, pan fl
 	if sink == "" {
 		return fmt.Errorf("unknown sound sink %q", player.Sink)
 	}
+	pan = normalizedPan(pan)
+	if handled, err := playPersistentWAV(ctx, sink, player.Sink == "test", data, volume, pan); handled {
+		return err
+	}
 	nativeSink := C.CString(sink)
 	defer C.free(unsafe.Pointer(nativeSink))
 	var nativeErr *C.GError
-	pan = normalizedPan(pan)
 	pipeline := C.start_sound(unsafe.Pointer(&data[0]), C.size_t(len(data)), C.double(volume), C.double(pan), nativeSink, &nativeErr)
 	if nativeErr != nil {
 		defer C.g_error_free(nativeErr)

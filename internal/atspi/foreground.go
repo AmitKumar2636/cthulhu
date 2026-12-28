@@ -86,11 +86,12 @@ func unpositionedWindowMatches(client xorg.Foreground, pid int, bounds, inner Re
 		bounds.Width == inner.Width && bounds.Height == inner.Height
 }
 
-// Some Chromium windows report AT-SPI extents in logical pixels while X11
-// reports physical pixels. Require the same origin and proportional dimensions
-// so a smaller dialog or unrelated sibling cannot claim the foreground client.
+// Some toolkits (such as GTK and Firefox on HiDPI X11) scale AT-SPI screen
+// origins as well as dimensions into logical pixels while X11 reports physical
+// pixels; Chromium may retain a physical origin with logical dimensions. Admit
+// these two measured contracts while rejecting shifted or smaller siblings.
 func scaledWindowMatches(accessible, xWindow Rectangle) bool {
-	if !accessible.Valid() || !xWindow.Valid() || accessible.X != xWindow.X || accessible.Y != xWindow.Y {
+	if !accessible.Valid() || !xWindow.Valid() {
 		return false
 	}
 	scaleX := float64(xWindow.Width) / float64(accessible.Width)
@@ -98,7 +99,19 @@ func scaledWindowMatches(accessible, xWindow Rectangle) bool {
 	if scaleX < 0.5 || scaleX > 3 || scaleY < 0.5 || scaleY > 3 {
 		return false
 	}
-	return math.Abs(scaleX-scaleY) <= 0.01*math.Max(scaleX, scaleY)
+	if math.Abs(scaleX-scaleY) > 0.01*math.Max(scaleX, scaleY) {
+		return false
+	}
+	if accessible.X == xWindow.X && accessible.Y == xWindow.Y {
+		return true
+	}
+	if accessible.Width == xWindow.Width && accessible.Height == xWindow.Height {
+		return false
+	}
+	tolX := 1 + math.Abs(float64(accessible.X))/float64(accessible.Width)
+	tolY := 1 + math.Abs(float64(accessible.Y))/float64(accessible.Height)
+	return math.Abs(float64(accessible.X)*scaleX-float64(xWindow.X)) <= tolX &&
+		math.Abs(float64(accessible.Y)*scaleY-float64(xWindow.Y)) <= tolY
 }
 
 // A menu popup remains within the foreground application's AT-SPI bus even

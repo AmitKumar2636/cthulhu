@@ -4,7 +4,13 @@
 
 package atspi
 
-import "context"
+import (
+	"context"
+	"maps"
+	"reflect"
+	"slices"
+	"sync"
+)
 
 // Owned by AccessibleTree under its mutex. Published data is immutable and can
 // outlive a replacement; ValidateDocumentRange rejects retired views. Dirty
@@ -14,13 +20,251 @@ type documentData struct {
 	indices map[ObjectID]int
 	ends    []int
 	rows    map[ObjectID][]ObjectReference
+	// complete is false when any node in the subtree arrived with an
+	// unavailable child list (a partial capture prefix). Retained views
+	// keep the flag they were built with; a later complete capture
+	// builds new data instead of flipping it.
+	complete bool
 	// validRevision is the tree revision at the last full validation.
 	validRevision uint64
 	validated     bool
+	// projectionOnce builds the shared flat projection (see
+	// document_projection.go) from nodes on first use. Nodes are complete
+	// before newDocumentData returns, so lazy building is race-free.
+	projectionOnce sync.Once
+	projection     *DocumentProjection
+}
+
+// retainedDocumentsLocked keeps cached document views whose subtree is
+// byte-for-byte identical in the freshly replaced tree. Recaptures are
+// usually triggered by churn elsewhere (chrome, another document, a
+// notification), and discarding every view forced the next navigation to
+// rebuild indices, rows, the flat projection, and cursor target indexes
+// for a document that did not change. A retained view keeps its identity
+// (SameContent), so those caches survive; its entries in the new tree are
+// clean by construction, so it is validated at the new revision. Any
+// difference — identity, generation, snapshot, geometry, text, children,
+// hidden or parent-editable derivation — drops only that document.
+// Called from Replace with the tree lock held and tree.nodes already
+// pointing at the new entries.
+func (tree *AccessibleTree) retainedDocumentsLocked() map[ObjectID]*documentData {
+	if len(tree.documents) == 0 {
+		return nil
+	}
+	var retained map[ObjectID]*documentData
+	for topLevel, data := range tree.documents {
+		if data == nil || len(data.nodes) == 0 || !tree.documentUnchangedLocked(topLevel, data) {
+			continue
+		}
+		if retained == nil {
+			retained = make(map[ObjectID]*documentData, len(tree.documents))
+		}
+		data.validated, data.validRevision = true, tree.revision
+		retained[topLevel] = data
+	}
+	return retained
+}
+
+// documentUnchangedLocked walks the new tree's subtree at topLevel in the
+// same pre-order navigationDocumentLocked built data.nodes from, comparing
+// each rebuilt node against the retained one. It stops at the first
+// difference.
+func (tree *AccessibleTree) documentUnchangedLocked(topLevel ObjectID, data *documentData) bool {
+	if data.nodes[0].Reference.ID() != topLevel {
+		return false
+	}
+	type pendingNode struct {
+		id     ObjectID
+		hidden bool
+	}
+	pending := []pendingNode{{id: topLevel}}
+	index := 0
+	for len(pending) > 0 {
+		if index >= len(data.nodes) {
+			return false
+		}
+		last := len(pending) - 1
+		next := pending[last]
+		pending = pending[:last]
+		entry, present := tree.nodes[next.id]
+		if !present {
+			return false
+		}
+		hidden := next.hidden || entry.geometry.VisibilityKnown && !entry.geometry.Visible
+		parentEditable := false
+		if entry.hasParent {
+			parent, ok := tree.nodes[entry.parent]
+			if !ok {
+				return false
+			}
+			parentEditable = parent.snapshot.Editable
+		}
+		old := data.nodes[index]
+		if old.Reference != newObjectReference(next.id, entry) ||
+			old.Parent != entry.parent ||
+			old.Geometry != entry.geometry ||
+			old.Hidden != hidden ||
+			old.ParentEditable != parentEditable ||
+			!slices.Equal(old.Children, entry.children) ||
+			!snapshotEqual(old.Snapshot, entry.snapshot) ||
+			!visibleTextEqual(old.Text, entry.text) {
+			return false
+		}
+		index++
+		for i := len(entry.children) - 1; i >= 0; i-- {
+			pending = append(pending, pendingNode{entry.children[i], hidden})
+		}
+	}
+	return index == len(data.nodes)
+}
+
+// snapshotEqual compares every Snapshot field without reflection.
+// reflect.DeepEqual measured slower than the document rebuild retention
+// exists to avoid. Fields that are not plainly comparable fall back to
+// DeepEqual for just that field (LibreOffice context, attribute-run
+// maps); context slices recurse. TestSnapshotEqualCoversAllFields fails
+// if a new Snapshot field appears without updating this function —
+// retention must fail safe (drop the view), never retain a stale one.
+func snapshotEqual(a, b Snapshot) bool {
+	if a.TextAttributeRun.Start != b.TextAttributeRun.Start ||
+		a.TextAttributeRun.End != b.TextAttributeRun.End ||
+		!maps.Equal(a.TextAttributeRun.Values, b.TextAttributeRun.Values) ||
+		len(a.TextAttributeRuns) != len(b.TextAttributeRuns) {
+		return false
+	}
+	for i := range a.TextAttributeRuns {
+		ra, rb := a.TextAttributeRuns[i], b.TextAttributeRuns[i]
+		if ra.Start != rb.Start || ra.End != rb.End || !maps.Equal(ra.Values, rb.Values) {
+			return false
+		}
+	}
+	if !snapshotSliceEqual(a.SpeechContext, b.SpeechContext) ||
+		!snapshotSliceEqual(a.BrailleContext, b.BrailleContext) {
+		return false
+	}
+	if (a.LibreOffice == nil) != (b.LibreOffice == nil) {
+		return false
+	}
+	if a.LibreOffice != nil && !reflect.DeepEqual(a.LibreOffice, b.LibreOffice) {
+		return false
+	}
+	return a.Mnemonic == b.Mnemonic &&
+		a.Misspelled == b.Misspelled &&
+		a.GrammarError == b.GrammarError &&
+		a.Spreadsheet == b.Spreadsheet &&
+		a.BrowserTab == b.BrowserTab &&
+		a.ExplicitName == b.ExplicitName &&
+		a.Autocomplete == b.Autocomplete &&
+		a.AutocompletePopup == b.AutocompletePopup &&
+		a.SupportsClick == b.SupportsClick &&
+		a.LiveRegion == b.LiveRegion &&
+		a.LivePoliteness == b.LivePoliteness &&
+		a.LiveAtomic == b.LiveAtomic &&
+		a.LayoutTable == b.LayoutTable &&
+		a.ChildCount == b.ChildCount &&
+		a.ChildCountKnown == b.ChildCountKnown &&
+		a.TableRowCount == b.TableRowCount &&
+		a.TableColumnCount == b.TableColumnCount &&
+		a.TableName == b.TableName &&
+		a.TablePath == b.TablePath &&
+		a.TableRowIndex == b.TableRowIndex &&
+		a.TableColumnIndex == b.TableColumnIndex &&
+		a.TablePositionKnown == b.TablePositionKnown &&
+		a.TableRowSpan == b.TableRowSpan &&
+		a.TableColumnSpan == b.TableColumnSpan &&
+		a.TableRowHeaders == b.TableRowHeaders &&
+		a.TableRowText == b.TableRowText &&
+		a.GUITable == b.GUITable &&
+		a.CharacterCount == b.CharacterCount &&
+		a.EmbeddedObjectCount == b.EmbeddedObjectCount &&
+		slices.Equal(a.TextChildren, b.TextChildren) &&
+		a.SelectionStart == b.SelectionStart &&
+		a.SelectionEnd == b.SelectionEnd &&
+		a.SelectionText == b.SelectionText &&
+		a.CompletionPrefixCharacter == b.CompletionPrefixCharacter &&
+		a.CaretWord == b.CaretWord &&
+		a.CaretWordStart == b.CaretWordStart &&
+		a.CaretWordEnd == b.CaretWordEnd &&
+		a.Visible == b.Visible &&
+		a.Showing == b.Showing &&
+		a.StatesKnown == b.StatesKnown &&
+		a.Active == b.Active &&
+		a.Focusable == b.Focusable &&
+		a.Focused == b.Focused &&
+		a.HasPopup == b.HasPopup &&
+		a.HeadingLevel == b.HeadingLevel &&
+		a.Checkable == b.Checkable &&
+		a.Checked == b.Checked &&
+		a.Defunct == b.Defunct &&
+		a.Editable == b.Editable &&
+		a.EditableRoot == b.EditableRoot &&
+		a.ReadOnlyCombo == b.ReadOnlyCombo &&
+		a.Expandable == b.Expandable &&
+		a.Expanded == b.Expanded &&
+		a.Indeterminate == b.Indeterminate &&
+		a.Invalid == b.Invalid &&
+		a.Multiselectable == b.Multiselectable &&
+		a.ReadOnly == b.ReadOnly &&
+		a.Required == b.Required &&
+		a.Selected == b.Selected &&
+		a.Sensitive == b.Sensitive &&
+		a.SensitiveKnown == b.SensitiveKnown &&
+		a.ValueKnown == b.ValueKnown &&
+		a.Visited == b.Visited &&
+		a.CurrentValue == b.CurrentValue &&
+		a.MaximumValue == b.MaximumValue &&
+		a.MinimumValue == b.MinimumValue &&
+		a.MinimumIncrement == b.MinimumIncrement &&
+		a.BusName == b.BusName &&
+		a.Path == b.Path &&
+		a.Name == b.Name &&
+		a.Role == b.Role &&
+		a.RadioGroupName == b.RadioGroupName &&
+		a.Description == b.Description &&
+		a.Text == b.Text &&
+		a.BrailleLine == b.BrailleLine &&
+		a.BrailleLineStart == b.BrailleLineStart &&
+		a.BrailleCaret == b.BrailleCaret &&
+		a.CaretCharacter == b.CaretCharacter &&
+		a.TextBeforeCaret == b.TextBeforeCaret &&
+		a.TextCaretKnown == b.TextCaretKnown &&
+		a.ValueText == b.ValueText &&
+		a.ApplicationName == b.ApplicationName &&
+		a.ApplicationProcess == b.ApplicationProcess &&
+		a.ApplicationPID == b.ApplicationPID &&
+		a.ToolkitName == b.ToolkitName &&
+		a.XMLRoles == b.XMLRoles &&
+		a.HTMLTag == b.HTMLTag &&
+		a.Display == b.Display &&
+		a.ElementID == b.ElementID &&
+		a.PositionInSet == b.PositionInSet &&
+		a.SetSize == b.SetSize &&
+		a.SoundGeometry == b.SoundGeometry
+}
+
+func snapshotSliceEqual(a, b []Snapshot) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if !snapshotEqual(a[i], b[i]) {
+			return false
+		}
+	}
+	return true
+}
+
+func visibleTextEqual(a, b VisibleText) bool {
+	return a.Known == b.Known &&
+		a.Limited == b.Limited &&
+		a.Issue == b.Issue &&
+		slices.Equal(a.Ranges, b.Ranges) &&
+		a.CaretKnown == b.CaretKnown &&
+		a.CaretOffset == b.CaretOffset
 }
 
 func newDocumentData(nodes []DocumentNode) *documentData {
-	data := &documentData{nodes: nodes, indices: make(map[ObjectID]int, len(nodes)), ends: make([]int, len(nodes))}
+	data := &documentData{nodes: nodes, indices: make(map[ObjectID]int, len(nodes)), ends: make([]int, len(nodes)), complete: true}
 	for index, node := range nodes {
 		data.indices[node.Reference.ID()] = index
 		data.ends[index] = index
@@ -138,6 +382,13 @@ func (tree *AccessibleTree) validateDocumentPathLocked(ctx context.Context, docu
 	}
 	if from < 0 || to < 0 || from >= len(document.Nodes) || to >= len(document.Nodes) {
 		return ErrStaleObject
+	}
+	// Fast path: this exact snapshot data was fully validated (or built
+	// from entirely clean entries) at the current tree revision, and
+	// every entry write or invalidation since then would have advanced
+	// the revision. DocumentView's cache relies on the same invariant.
+	if document.data.validated && document.data.validRevision == tree.revision {
+		return nil
 	}
 	// Ancestor checks depend only on the ancestor and this call's flags, and
 	// any failure returns immediately. Once an ancestor passes, its own

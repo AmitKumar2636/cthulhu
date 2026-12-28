@@ -71,7 +71,30 @@ type Worker struct {
 	documentCursors      map[*atspi.AccessibleTree]*DocumentCursor
 	documentCursorEpochs map[*atspi.AccessibleTree]uint64
 	documentCursorOrder  []*atspi.AccessibleTree
+
+	// Single-entry element-list label cache, keyed by shared snapshot
+	// identity. Labels are a pure function of one immutable snapshot, and
+	// opening lists repeatedly on a large page otherwise rebuilds the
+	// reverse-order label map every time. Touched only by listDocument
+	// on the run goroutine; no lock.
+	labelDocument atspi.DocumentSnapshot
+	labelCache    map[atspi.ObjectID]string
+
+	// Background document refresh tuning. The run loop periodically
+	// re-warms the active document when the capturer's invalidation
+	// counter moved since the last warm, so churn between keypresses is
+	// absorbed off the interactive path. Set before Start; the defaults
+	// in NewWorker bound background capture to a short budget every few
+	// seconds at most, and only while the worker is idle.
+	backgroundRefreshInterval time.Duration
+	backgroundWarmCooldown    time.Duration
+	backgroundWarmBudget      time.Duration
 }
+
+// backgroundWarmFailureBackoff suppresses background refresh attempts
+// after a failed warm (for example a busy provider) so a hung document
+// cannot keep the provider thread occupied in a retry loop.
+const backgroundWarmFailureBackoff = 15 * time.Second
 
 // SetDocumentBrailleEnabled avoids extra native line reads while braille is off.
 func (worker *Worker) SetDocumentBrailleEnabled(enabled bool) {
@@ -124,13 +147,16 @@ func NewWorker(capturer TreeCapturer, captureTimeout time.Duration) (*Worker, er
 		return nil, errors.New("create object review worker: capture timeout must be positive")
 	}
 	return &Worker{
-		capturer:               capturer,
-		captureTimeout:         captureTimeout,
-		flatCaptureTimeout:     captureTimeout,
-		documentCaptureTimeout: captureTimeout,
-		wakeFocus:              make(chan struct{}, 1),
-		requests:               make(chan request, requestCapacity),
-		results:                make(chan Result, resultCapacity),
+		capturer:                  capturer,
+		captureTimeout:            captureTimeout,
+		flatCaptureTimeout:        captureTimeout,
+		documentCaptureTimeout:    captureTimeout,
+		backgroundRefreshInterval: 250 * time.Millisecond,
+		backgroundWarmCooldown:    2 * time.Second,
+		backgroundWarmBudget:      750 * time.Millisecond,
+		wakeFocus:                 make(chan struct{}, 1),
+		requests:                  make(chan request, requestCapacity),
+		results:                   make(chan Result, resultCapacity),
 	}, nil
 }
 
@@ -298,6 +324,53 @@ func (worker *Worker) run(ctx context.Context, done chan<- struct{}) {
 			}
 		}
 	}
+	// Background refresh state: only the focus a successful warm already
+	// synced is eligible, and only when the capturer reports new
+	// invalidations since that warm. Runs on this goroutine, so it can
+	// never race foreground document work; the ticker simply does
+	// nothing while requests are queued.
+	var warmedFocus atspi.ObjectID
+	var warmedInvalidations uint64
+	var lastBackgroundWarm time.Time
+	var backgroundSuppressedUntil time.Time
+	noteWarmed := func(at time.Time) {
+		warmedFocus = worker.focus()
+		if source, ok := worker.capturer.(invalidationCounter); ok {
+			warmedInvalidations = source.TreeInvalidations()
+		}
+		lastBackgroundWarm = at
+	}
+	backgroundWarm := func() {
+		source, ok := worker.capturer.(invalidationCounter)
+		if !ok || document == nil {
+			return
+		}
+		focus := worker.focus()
+		if !focus.Valid() || focus != warmedFocus {
+			return
+		}
+		now := time.Now()
+		if now.Before(backgroundSuppressedUntil) || now.Sub(lastBackgroundWarm) < worker.backgroundWarmCooldown {
+			return
+		}
+		invalidations := source.TreeInvalidations()
+		if invalidations == warmedInvalidations {
+			return
+		}
+		warmedInvalidations = invalidations
+		lastBackgroundWarm = now
+		next, warmed := worker.warmDocument(ctx, document, worker.documentLoadEpoch.Load(), worker.backgroundWarmBudget, true)
+		document = next
+		if !warmed {
+			backgroundSuppressedUntil = now.Add(backgroundWarmFailureBackoff)
+		}
+	}
+	var refreshC <-chan time.Time
+	if worker.backgroundRefreshInterval > 0 {
+		refresh := time.NewTicker(worker.backgroundRefreshInterval)
+		defer refresh.Stop()
+		refreshC = refresh.C
+	}
 	for {
 		// A ready request/result channel can win a select even after Stop.
 		// Do not drain queued work or start further captures during shutdown.
@@ -316,6 +389,11 @@ func (worker *Worker) run(ctx context.Context, done chan<- struct{}) {
 					cursor = next
 				}
 				continue
+			case <-refreshC:
+				if held == nil && len(worker.requests) == 0 {
+					backgroundWarm()
+				}
+				continue
 			case request = <-worker.requests:
 			}
 		}
@@ -332,6 +410,9 @@ func (worker *Worker) run(ctx context.Context, done chan<- struct{}) {
 				flat, flatTree = &FlatCursor{}, nil
 				documentEpoch = epoch
 				failedDocumentBefore = time.Time{}
+				warmedFocus = atspi.ObjectID{}
+				lastBackgroundWarm = time.Time{}
+				backgroundSuppressedUntil = time.Time{}
 			}
 			if request.documentList != nil {
 				list, err := worker.listDocument(ctx, document, request.documentList)
@@ -340,7 +421,13 @@ func (worker *Worker) run(ctx context.Context, done chan<- struct{}) {
 			}
 			if request.warmDocument {
 				if request.documentEpoch == documentEpoch {
-					document = worker.warmDocument(ctx, document, request.documentLoadEpoch)
+					var warmed bool
+					document, warmed = worker.warmDocument(ctx, document, request.documentLoadEpoch, 3*time.Second, false)
+					if warmed {
+						noteWarmed(time.Now())
+					} else {
+						warmedFocus = atspi.ObjectID{}
+					}
 				}
 				continue
 			}

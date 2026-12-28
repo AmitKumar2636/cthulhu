@@ -122,11 +122,22 @@ func (worker *Worker) routeDocumentBraille(ctx context.Context, cursor *Document
 				break
 			}
 		}
-		if position >= 0 {
+	assemble:
+		for position >= 0 {
 			parts, err := collectVisualLine(deadline, reader, doc, indices, visualLineOwners(doc.Nodes), position, caretOffset, true)
 			if err == nil && len(parts) > 1 {
 				line, _, _ := assembleVisualLine(cursor.tree, doc, parts)
 				result.DocumentCaretLine = &line
+				break
+			}
+			// Providers can transiently report invalid fragment bounds
+			// immediately after caret placement. Assembly is read-only,
+			// so retry within the same budget instead of dropping the
+			// surrounding fragments.
+			select {
+			case <-deadline.Done():
+				break assemble
+			case <-time.After(5 * time.Millisecond):
 			}
 		}
 	}

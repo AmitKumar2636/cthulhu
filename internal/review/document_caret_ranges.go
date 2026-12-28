@@ -66,6 +66,15 @@ func caretNodeRanges(nodes []atspi.DocumentNode) []caretRange {
 			for _, id := range node.Children {
 				if direct[id] {
 					if child, ok := byID[id]; ok {
+						info := atspi.EmbeddedChildInfo{
+							ID:         nodes[child].Reference.ID(),
+							Role:       nodes[child].Snapshot.Role,
+							Tag:        nodes[child].Snapshot.HTMLTag,
+							ChildCount: len(nodes[child].Children),
+						}
+						if atspi.IsChromiumTextLeaf(info) {
+							continue
+						}
 						visit(child)
 					}
 				}

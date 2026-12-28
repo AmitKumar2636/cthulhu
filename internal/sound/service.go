@@ -395,9 +395,11 @@ func (service *Service) Stop(ctx context.Context) error {
 	}
 	if playStopCue {
 		if err := service.play(ctx, Cue{Name: "stop"}); err != nil {
+			ClosePersistentPipelines()
 			return err
 		}
 	}
+	ClosePersistentPipelines()
 	service.mutex.Lock()
 	service.stopPending = false
 	service.done = nil

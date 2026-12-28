@@ -27,6 +27,8 @@ import (
 	"sync/atomic"
 	"time"
 	"unsafe"
+
+	"github.com/godbus/dbus/v5"
 )
 
 /*
@@ -159,6 +161,14 @@ type Adapter struct {
 	hungMutex                sync.Mutex
 	hungBuses                map[string]time.Time
 	treeMutex                sync.Mutex
+	mirrorMutex              sync.Mutex
+	mirror                   *MirrorState
+	dbusMutex                sync.Mutex
+	dbusConn                 *dbus.Conn
+	dbusCache                map[string]map[ObjectID]CacheItem
+	dbusWarmInFlight         map[string]bool
+	dbusWarmLast             map[string]time.Time
+	warmBusFunc              func(context.Context, string) (int, error)
 	tree                     *AccessibleTree
 	documentTree             *AccessibleTree
 	documentTextTree         *AccessibleTree
@@ -549,6 +559,9 @@ func (adapter *Adapter) rotateDocumentSlotsAndRelease(root ObjectID, release fun
 	adapter.documentTextTree = stashed.textTree
 	adapter.nativeDocument = stashed.sources
 	adapter.documentSlotRoot = root
+	if stashed.tree != nil {
+		adapter.SeedMirrorFromTree(stashed.tree)
+	}
 }
 
 func (adapter *Adapter) stashDocumentLocked(root ObjectID, document stashedDocument) []stashedDocument {

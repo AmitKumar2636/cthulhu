@@ -7,7 +7,6 @@ package atspi
 import (
 	"errors"
 	"image"
-	"math"
 
 	"git.stormux.org/storm/cthulhu/internal/platform/xorg"
 )
@@ -80,18 +79,8 @@ func ocrScreenBounds(bounds, window Rectangle, client xorg.Foreground) (image.Re
 	return mapped, nil
 }
 
-// GTK can scale the root origin as well as dimensions; Chromium may retain
-// a physical root origin. Admit these two measured contracts only. Other
-// monitor-dependent origin conventions need separate evidence.
+// Match the same proportional scaling and origin contracts used for
+// foreground window correlation.
 func ocrWindowMatches(provider, native Rectangle) bool {
-	if !provider.Valid() || !native.Valid() {
-		return false
-	}
-	scaleX, scaleY := float64(native.Width)/float64(provider.Width), float64(native.Height)/float64(provider.Height)
-	if scaleX < 0.5 || scaleX > 3 || scaleY < 0.5 || scaleY > 3 || math.Abs(scaleX-scaleY) > 0.01*math.Max(scaleX, scaleY) {
-		return false
-	}
-	return provider.X == native.X && provider.Y == native.Y ||
-		math.Abs(float64(provider.X)*scaleX-float64(native.X)) <= 1 &&
-			math.Abs(float64(provider.Y)*scaleY-float64(native.Y)) <= 1
+	return scaledWindowMatches(provider, native)
 }

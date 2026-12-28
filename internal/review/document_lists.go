@@ -120,6 +120,10 @@ func (worker *Worker) listDocument(ctx context.Context, cursor *DocumentCursor, 
 	if err != nil {
 		return list, err
 	}
+	if !doc.Complete {
+		// Never present a partial prefix as the document's element list.
+		return list, atspi.ErrIncompleteTree
+	}
 	current := list.focus
 	if cursor != nil {
 		cursor.mu.Lock()
@@ -132,21 +136,7 @@ func (worker *Worker) listDocument(ctx context.Context, cursor *DocumentCursor, 
 		cursor.mu.Unlock()
 	}
 	list.tree = tree
-	// Unnamed clickable sections and containers often expose their readable
-	// label only in static descendants. Assemble bounded labels once, in
-	// reverse tree order, instead of rescanning each candidate's subtree.
-	labels := make(map[atspi.ObjectID]string, len(doc.Nodes))
-	for index := len(doc.Nodes) - 1; index >= 0; index-- {
-		node := doc.Nodes[index]
-		if node.Hidden {
-			continue
-		}
-		var childLabels []string
-		for _, child := range node.Children {
-			childLabels = append(childLabels, labels[child])
-		}
-		labels[node.Reference.ID()] = documentNodeLabel(node.Snapshot, childLabels)
-	}
+	labels := worker.documentLabels(doc)
 	parents := make(map[atspi.ObjectID]atspi.ObjectID, len(doc.Nodes))
 	indices := make(map[atspi.ObjectID]int)
 	for _, node := range doc.Nodes {
@@ -167,6 +157,33 @@ func (worker *Worker) listDocument(ctx context.Context, cursor *DocumentCursor, 
 		return DocumentListSnapshot{}, atspi.ErrStaleObject
 	}
 	return list, captureContext.Err()
+}
+
+// documentLabels assembles the bounded label of every node in one
+// snapshot: unnamed clickable sections and containers often expose their
+// readable label only in static descendants, so labels are built once in
+// reverse tree order instead of rescanning each candidate's subtree. The
+// result is cached against the snapshot's shared identity and reused
+// across list opens until a genuinely different snapshot arrives.
+// Callers run on the worker goroutine (listDocument); no locking.
+func (worker *Worker) documentLabels(doc atspi.DocumentSnapshot) map[atspi.ObjectID]string {
+	if worker.labelCache != nil && worker.labelDocument.SameContent(doc) {
+		return worker.labelCache
+	}
+	labels := make(map[atspi.ObjectID]string, len(doc.Nodes))
+	for index := len(doc.Nodes) - 1; index >= 0; index-- {
+		node := doc.Nodes[index]
+		if node.Hidden {
+			continue
+		}
+		var childLabels []string
+		for _, child := range node.Children {
+			childLabels = append(childLabels, labels[child])
+		}
+		labels[node.Reference.ID()] = documentNodeLabel(node.Snapshot, childLabels)
+	}
+	worker.labelDocument, worker.labelCache = doc, labels
+	return labels
 }
 
 // documentNodeLabel is the bounded readable label for one captured node:

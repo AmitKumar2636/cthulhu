@@ -156,15 +156,35 @@ func TestNavigationDocumentRejectsRetiredViewsAndCanceledMoves(t *testing.T) {
 	if err := tree.ValidateDocumentRange(ctx, view, 0, 0); !errors.Is(err, context.Canceled) {
 		t.Fatal(err)
 	}
+	// An identical replacement retains the view: the subtree is verified
+	// node-for-node in Replace, so the old immutable data still describes
+	// the tree exactly and caches keyed on its identity stay valid.
 	if err := tree.Replace(testID("/root"), documentTestNodes()); err != nil {
 		t.Fatal(err)
 	}
+	if err := tree.ValidateDocumentRange(context.Background(), view, 0, 0); err != nil {
+		t.Fatal("identical replacement retired the view", err)
+	}
+	retained, _ := tree.NavigationDocument(context.Background(), ref)
+	if !retained.SameContent(view) {
+		t.Fatal("identical replacement did not retain navigation data")
+	}
+	// A replacement that changes the document retires the old view.
+	changed := documentTestNodes()
+	for i := range changed {
+		if changed[i].Snapshot.ID() == testID("/heading") {
+			changed[i].Snapshot.Name = "Changed heading"
+		}
+	}
+	if err := tree.Replace(testID("/root"), changed); err != nil {
+		t.Fatal(err)
+	}
 	if err := tree.ValidateDocumentRange(context.Background(), view, 0, 0); !errors.Is(err, ErrStaleObject) {
-		t.Fatal("replacement retained old view", err)
+		t.Fatal("changed replacement retained old view", err)
 	}
 	fresh, _ := tree.NavigationDocument(context.Background(), ref)
 	if fresh.SameContent(view) {
-		t.Fatal("replacement reused navigation data")
+		t.Fatal("changed replacement reused navigation data")
 	}
 	tree.Invalidate(testID("/link"))
 	if err := tree.ValidateDocumentRange(context.Background(), fresh, 0, 0); !errors.Is(err, ErrStaleObject) {
