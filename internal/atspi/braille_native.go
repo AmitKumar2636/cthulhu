@@ -15,16 +15,6 @@ import (
 	"unicode/utf8"
 )
 
-// BrailleRoute refers to the exact source span which produced the display.
-// Revalidate it on the GLib thread so edits or focus changes cannot route a
-// delayed hardware key into different content.
-type BrailleRoute struct {
-	Focus         ObjectID
-	Position      ObjectReference // Valid only for document browse routing.
-	Line          string
-	Start, Offset int
-}
-
 func (adapter *Adapter) RouteBraille(ctx context.Context, route BrailleRoute) error {
 	_, err := adapter.documentOperation(ctx, treeCaptureRequest{brailleRoute: &route})
 	return err

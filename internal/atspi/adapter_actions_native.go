@@ -14,17 +14,6 @@ import (
 	"errors"
 )
 
-type AccessibleAction struct{ Name, Label string }
-type ActionTarget struct {
-	Object, Window, Focus ObjectID
-	Epoch                 uint64
-	Role                  string
-}
-type ActionSet struct {
-	Target  ActionTarget
-	Actions []AccessibleAction
-}
-
 func (adapter *Adapter) AccessibleActions(ctx context.Context, object ObjectID) (ActionSet, error) {
 	result, err := adapter.documentOperation(ctx, treeCaptureRequest{listActions: true, reviewFocus: object})
 	return result.actions, err

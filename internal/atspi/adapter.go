@@ -37,84 +37,6 @@ import (
 */
 import "C"
 
-const eventQueueCapacity = 64
-
-const (
-	FocusEvent                 = "focus:"
-	FocusedStateEvent          = "object:state-changed:focused"
-	WindowActivatedEvent       = "window:activate"
-	WindowDeactivatedEvent     = "window:deactivate"
-	WindowDestroyedEvent       = "window:destroy"
-	WindowCreateEvent          = "window:create"
-	CaretEvent                 = "object:text-caret-moved"
-	MouseButtonEvent           = "mouse:button"
-	TextSelectionChangedEvent  = "object:text-selection-changed"
-	TextInsertedEvent          = "object:text-changed:insert"
-	TextDeletedEvent           = "object:text-changed:delete"
-	ValueChangedEvent          = "object:value-changed"
-	AccessibleValueEvent       = "object:property-change:accessible-value"
-	AccessibleNameEvent        = "object:property-change:accessible-name"
-	ActiveDescendantEvent      = "object:active-descendant-changed"
-	SelectionChangedEvent      = "object:selection-changed"
-	SelectedStateEvent         = "object:state-changed:selected"
-	ChildrenChangedEvent       = "object:children-changed"
-	ChildrenAddedEvent         = "object:children-changed:add"
-	ChildrenRemovedEvent       = "object:children-changed:remove"
-	DefunctStateEvent          = "object:state-changed:defunct"
-	BoundsChangedEvent         = "object:bounds-changed"
-	VisibleStateEvent          = "object:state-changed:visible"
-	ShowingStateEvent          = "object:state-changed:showing"
-	TextBoundsChangedEvent     = "object:text-bounds-changed"
-	TextAttributesChangedEvent = "object:text-attributes-changed"
-	DocumentReloadEvent        = "document:reload"
-	DocumentLoadCompleteEvent  = "document:load-complete"
-	DocumentLoadStoppedEvent   = "document:load-stopped"
-	BusyStateEvent             = "object:state-changed:busy"
-	AnnouncementEvent          = "object:announcement"
-)
-
-var eventTypes = []string{
-	FocusEvent,
-	FocusedStateEvent,
-	WindowActivatedEvent,
-	WindowDeactivatedEvent,
-	WindowDestroyedEvent,
-	WindowCreateEvent,
-	CaretEvent,
-	TextSelectionChangedEvent,
-	TextInsertedEvent,
-	TextDeletedEvent,
-	ValueChangedEvent,
-	AccessibleValueEvent,
-	AccessibleNameEvent,
-	ActiveDescendantEvent,
-	SelectionChangedEvent,
-	ChildrenChangedEvent,
-	DefunctStateEvent,
-	BoundsChangedEvent,
-	VisibleStateEvent,
-	ShowingStateEvent,
-	TextBoundsChangedEvent,
-	TextAttributesChangedEvent,
-	DocumentReloadEvent,
-	DocumentLoadCompleteEvent,
-	DocumentLoadStoppedEvent,
-	BusyStateEvent,
-	AnnouncementEvent,
-	"object:state-changed:checked",
-	"object:state-changed:expanded",
-	"object:state-changed:indeterminate",
-	"object:state-changed:invalid-entry",
-	"object:state-changed:pressed",
-	"object:state-changed:read-only",
-	"object:state-changed:editable",
-	"object:state-changed:required",
-	SelectedStateEvent,
-	"object:state-changed:sensitive",
-	"object:state-changed:visited",
-	MouseButtonEvent,
-}
-
 type Adapter struct {
 	captureLogger        atomic.Pointer[slog.Logger]
 	libreOfficeHeaders   libreOfficeHeaderStore       // copied choices shared with the event loop
@@ -260,16 +182,6 @@ type treeCaptureRequest struct {
 	result            chan treeCaptureResult
 }
 
-// PointReview is copied metadata for the accessible at a screen point.
-// Text ranges are optional and never include password contents.
-type PointReview struct {
-	Snapshot   Snapshot
-	Window     ObjectID
-	Word, Line string
-	LineStart  int
-	Offset     int // native text offset at the pointer, or -1
-}
-
 func (adapter *Adapter) ReviewAtPoint(ctx context.Context, x, y, pid int) (PointReview, error) {
 	if ctx == nil {
 		return PointReview{}, errors.New("review pointer: nil context")
@@ -378,8 +290,6 @@ func (adapter *Adapter) SetCaptureLogger(logger *slog.Logger) {
 	adapter.captureLogger.Store(logger)
 }
 
-const providerHungCooldown = 2 * time.Second
-
 // markProviderHung records a capture deadline for one application bus.
 // Orca similarly remembers hung objects briefly so later commands skip
 // straight past a provider that just stalled.
@@ -480,8 +390,6 @@ func (adapter *Adapter) capture(ctx context.Context, reviewFocus ObjectID, captu
 func (adapter *Adapter) installTree(root ObjectID, nodes []TreeNode) (*AccessibleTree, error) {
 	return adapter.installCapturedTree(root, nodes, false, false)
 }
-
-const maxStashedDocuments = 3
 
 type stashedDocument struct {
 	tree, textTree *AccessibleTree

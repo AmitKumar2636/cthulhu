@@ -16,8 +16,6 @@ import (
 	"unsafe"
 )
 
-type TransferItem struct{ Text, Path string }
-
 // ReadTransferItem reads one current line or one explicit path from the
 // foreground object. It never walks descendants or reads password contents.
 func (adapter *Adapter) ReadTransferItem(ctx context.Context, object ObjectID, offset int) (TransferItem, error) {

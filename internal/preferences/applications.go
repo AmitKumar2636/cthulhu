@@ -2,12 +2,51 @@
 // Authors: Storm Dragon, Angus Kola
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+//go:build !atspi_purego
+
 package preferences
 
 /*
 #cgo pkg-config: atspi-2
 #include <stdlib.h>
+#include <atspi/atspi.h>
 #include "native_applications.h"
+
+typedef struct { char *name; unsigned int pid; } AccessibleApplication;
+
+// Used only in the isolated preferences helper. The reader's AT-SPI loop
+// and timeout remain untouched.
+static AccessibleApplication *prefs_application_names(int *count) {
+	*count = 0;
+	if (atspi_init() != 0) return NULL;
+	atspi_set_timeout(250, 250);
+	AtspiAccessible *desktop = atspi_get_desktop(0);
+	if (!desktop) { atspi_exit(); return NULL; }
+	GError *error = NULL;
+	int children = MIN(atspi_accessible_get_child_count(desktop, &error), 4096);
+	g_clear_error(&error);
+	AccessibleApplication *names = g_new0(AccessibleApplication, MAX(children, 1));
+	for (int i = 0; i < children; i++) {
+		AtspiAccessible *application = atspi_accessible_get_child_at_index(desktop, i, &error);
+		g_clear_error(&error);
+		if (!application) continue;
+		char *name = atspi_accessible_get_name(application, &error);
+		g_clear_error(&error);
+		unsigned int pid = atspi_accessible_get_process_id(application, &error);
+		g_clear_error(&error);
+		if ((name && *name) || pid) names[(*count)++] = (AccessibleApplication){name, pid};
+		else g_free(name);
+		g_object_unref(application);
+	}
+	g_object_unref(desktop);
+	atspi_exit();
+	return names;
+}
+
+static void prefs_free_application_names(AccessibleApplication *names, int count) {
+	for (int i = 0; i < count; i++) g_free(names[i].name);
+	g_free(names);
+}
 */
 import "C"
 

@@ -14,13 +14,6 @@ import (
 	"unsafe"
 )
 
-// CharacterAttributes is a copy of the current AT-SPI text attribute run.
-// Native handles remain on the GLib thread.
-type CharacterAttributes struct {
-	Object ObjectID
-	Values map[string]string
-}
-
 var spokenCharacterAttributeKeys = [...]string{
 	"size", "family-name", "weight", "indent", "underline",
 	"strikethrough", "justification", "style", "paragraph-style",

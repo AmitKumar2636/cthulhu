@@ -274,7 +274,7 @@ func (c *GoTreeCapturer) Capture(ctx context.Context, opts GoCaptureOptions, pre
 
 	retryCache := make(map[ObjectID]GoCachedNode, len(first.Cached))
 	for id, entry := range first.Cached {
-		retryCache[id] = cloneGoCachedNode(entry)
+		retryCache[id] = entry
 	}
 	retriedParents := make([]ObjectID, 0, len(staleParents))
 	for id := range staleParents {
@@ -335,11 +335,20 @@ func (c *GoTreeCapturer) walk(
 		parentIndex int
 	}
 
-	pending := []pendingItem{{id: opts.Root, parentIndex: -1}}
-	scheduled := map[ObjectID]struct{}{opts.Root: {}}
-	nodes := make([]TreeNode, 0, min(128, opts.MaxNodes))
-	reusedChildren := make([]bool, 0, min(128, opts.MaxNodes))
-	captured := make(map[ObjectID]GoCachedNode)
+	initCap := min(128, opts.MaxNodes)
+	if len(previous) > 0 {
+		initCap = min(len(previous), opts.MaxNodes)
+	}
+	pending := make([]pendingItem, 1, min(128, opts.MaxNodes))
+	pending[0] = pendingItem{id: opts.Root, parentIndex: -1}
+	scheduled := make(map[ObjectID]struct{}, initCap)
+	scheduled[opts.Root] = struct{}{}
+	nodes := make([]TreeNode, 0, initCap)
+	var reusedChildren []bool
+	if staleParents != nil {
+		reusedChildren = make([]bool, 0, initCap)
+	}
+	captured := make(map[ObjectID]GoCachedNode, initCap)
 	textBytes := 0
 
 	partialResult := func(ctxErr error) (GoCaptureResult, error) {
@@ -351,7 +360,7 @@ func (c *GoTreeCapturer) walk(
 		for _, node := range truncated {
 			id := node.Snapshot.ID()
 			if entry, ok := captured[id]; ok {
-				entry.Node.Children = append([]ObjectID(nil), node.Children...)
+				entry.Node.Children = node.Children
 				entry.Node.ChildrenUnavailable = node.ChildrenUnavailable
 				entry.ChildrenUnavailable = node.ChildrenUnavailable
 				live[id] = entry
@@ -374,12 +383,13 @@ func (c *GoTreeCapturer) walk(
 				break
 			}
 		}
-		if entry, ok := captured[nodes[parentIndex].Snapshot.ID()]; ok {
-			entry.Node.Children = append([]ObjectID(nil), nodes[parentIndex].Children...)
-			captured[nodes[parentIndex].Snapshot.ID()] = entry
+		parentID := nodes[parentIndex].Snapshot.ID()
+		if entry, ok := captured[parentID]; ok {
+			entry.Node.Children = nodes[parentIndex].Children
+			captured[parentID] = entry
 		}
 		if staleParents != nil && reusedChildren[parentIndex] {
-			staleParents[nodes[parentIndex].Snapshot.ID()] = struct{}{}
+			staleParents[parentID] = struct{}{}
 		}
 	}
 
@@ -458,29 +468,32 @@ func (c *GoTreeCapturer) walk(
 				return GoCaptureResult{}, err
 			}
 		} else {
-			data = cloneGoNodeData(cached.Node)
+			// Reuse immutable cached node slices; dropEdgeFromParent and
+			// partialTreeNodes use copy-on-write and never mutate backing arrays.
+			data = cached.Node
 		}
 
 		if err := c.checkGeneration(item.id.BusName, data.Generation, initialGens); err != nil {
 			return GoCaptureResult{}, err
 		}
-		if err := c.checkGeneration(opts.Root.BusName, 0, initialGens); err != nil {
-			return GoCaptureResult{}, err
+		if refresh && item.id.BusName != opts.Root.BusName {
+			if err := c.checkGeneration(opts.Root.BusName, 0, initialGens); err != nil {
+				return GoCaptureResult{}, err
+			}
 		}
 
 		nodeID := data.ID
-		if !nodeID.Valid() {
+		if nodeID != item.id && !isValidObjectID(nodeID) {
 			nodeID = item.id
 		}
-		if !nodeID.Valid() {
-			return GoCaptureResult{}, fmt.Errorf("%w: node identity is invalid", ErrInvalidTree)
-		}
-		if !data.Snapshot.ID().Valid() {
-			data.Snapshot.BusName = nodeID.BusName
-			data.Snapshot.Path = nodeID.Path
-		} else if data.Snapshot.ID() != nodeID {
-			return GoCaptureResult{}, fmt.Errorf("%w: snapshot identity %s%s != %s%s",
-				ErrInvalidTree, data.Snapshot.BusName, data.Snapshot.Path, nodeID.BusName, nodeID.Path)
+		if snapID := data.Snapshot.ID(); snapID != nodeID {
+			if !isValidObjectID(snapID) {
+				data.Snapshot.BusName = nodeID.BusName
+				data.Snapshot.Path = nodeID.Path
+			} else {
+				return GoCaptureResult{}, fmt.Errorf("%w: snapshot identity %s%s != %s%s",
+					ErrInvalidTree, data.Snapshot.BusName, data.Snapshot.Path, nodeID.BusName, nodeID.Path)
+			}
 		}
 		data.ID = nodeID
 
@@ -503,7 +516,9 @@ func (c *GoTreeCapturer) walk(
 			}
 			if textBytes+size <= maxTreeTextBytes {
 				text = data.Text
-				text.Ranges = append([]TextRange(nil), data.Text.Ranges...)
+				if refresh && len(data.Text.Ranges) > 0 {
+					text.Ranges = append([]TextRange(nil), data.Text.Ranges...)
+				}
 				textBytes += size
 			}
 		}
@@ -517,11 +532,14 @@ func (c *GoTreeCapturer) walk(
 		if captureChildren {
 			rawChildren = data.Children
 		}
-		admitted := make([]ObjectID, 0, len(rawChildren))
+		var admitted []ObjectID
 		childrenUnavailable := data.ChildrenUnavailable
 		parentIndex := len(nodes)
-		for _, childID := range rawChildren {
+		for i, childID := range rawChildren {
 			if err := ctx.Err(); err != nil {
+				if admitted == nil {
+					admitted = rawChildren[:i:i]
+				}
 				nodes = append(nodes, TreeNode{
 					Snapshot:            data.Snapshot,
 					Children:            admitted,
@@ -535,23 +553,38 @@ func (c *GoTreeCapturer) walk(
 				}
 				return partialResult(err)
 			}
-			if !childID.Valid() {
+			if !isValidObjectID(childID) {
 				return GoCaptureResult{}, fmt.Errorf("%w: child identity is invalid", ErrInvalidTree)
 			}
 			if opts.ReviewBusName != "" && childID.BusName != opts.ReviewBusName {
+				if admitted == nil {
+					admitted = make([]ObjectID, i, len(rawChildren)-1)
+					copy(admitted, rawChildren[:i])
+				}
 				continue
 			}
 			if _, duplicate := scheduled[childID]; duplicate {
 				// First-edge-wins cycle guard matching admitNativeChild.
+				if admitted == nil {
+					admitted = make([]ObjectID, i, len(rawChildren)-1)
+					copy(admitted, rawChildren[:i])
+				}
 				continue
 			}
 			if len(scheduled) >= opts.MaxNodes {
 				return GoCaptureResult{}, fmt.Errorf("%w: tree exceeds limit %d", ErrInvalidTree, opts.MaxNodes)
 			}
-			if !admitChild(scheduled, childID) {
-				continue
+			scheduled[childID] = struct{}{}
+			if admitted != nil {
+				admitted = append(admitted, childID)
 			}
-			admitted = append(admitted, childID)
+		}
+		if admitted == nil && len(rawChildren) > 0 {
+			if refresh {
+				admitted = append([]ObjectID(nil), rawChildren...)
+			} else {
+				admitted = rawChildren
+			}
 		}
 
 		// Push in reverse order so the LIFO stack visits children in forward order.
@@ -559,7 +592,7 @@ func (c *GoTreeCapturer) walk(
 			pending = append(pending, pendingItem{id: admitted[i], parentIndex: parentIndex})
 		}
 
-		data.Children = append([]ObjectID(nil), admitted...)
+		data.Children = admitted
 		data.ChildrenUnavailable = childrenUnavailable
 		nodes = append(nodes, TreeNode{
 			Snapshot:            data.Snapshot,
@@ -568,7 +601,9 @@ func (c *GoTreeCapturer) walk(
 			Text:                text,
 			ChildrenUnavailable: childrenUnavailable,
 		})
-		reusedChildren = append(reusedChildren, !refresh && canReuseChildren && captureChildren)
+		if staleParents != nil {
+			reusedChildren = append(reusedChildren, !refresh && canReuseChildren && captureChildren)
+		}
 		captured[nodeID] = GoCachedNode{
 			Node:                data,
 			ChildrenUnavailable: childrenUnavailable,
@@ -604,4 +639,75 @@ func cloneGoNodeData(node GoNodeData) GoNodeData {
 func cloneGoCachedNode(entry GoCachedNode) GoCachedNode {
 	entry.Node = cloneGoNodeData(entry.Node)
 	return entry
+}
+
+// isValidObjectID matches ObjectID.Valid without allocating via strings.Split
+// or strings.Fields. All accepted bytes are ASCII non-whitespace, so length
+// bounds plus character checks imply id == NewObjectID(id.BusName, id.Path).
+func isValidObjectID(id ObjectID) bool {
+	return isValidBusNameNoAlloc(id.BusName) && isValidObjectPathNoAlloc(id.Path)
+}
+
+func isValidBusNameNoAlloc(name string) bool {
+	if len(name) == 0 || len(name) > 255 || len(name) > maxSnapshotFieldLength {
+		return false
+	}
+	unique := name[0] == ':'
+	i := 0
+	if unique {
+		i = 1
+	}
+	dots := 0
+	partLen := 0
+	for ; i < len(name); i++ {
+		c := name[i]
+		if c == '.' {
+			if partLen == 0 {
+				return false
+			}
+			dots++
+			partLen = 0
+			continue
+		}
+		letter := (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z')
+		digit := c >= '0' && c <= '9'
+		if !letter && !digit && c != '_' && c != '-' {
+			return false
+		}
+		if partLen == 0 && !unique && digit {
+			return false
+		}
+		partLen++
+	}
+	return dots >= 1 && partLen > 0
+}
+
+func isValidObjectPathNoAlloc(path string) bool {
+	if len(path) == 0 || len(path) > maxSnapshotFieldLength {
+		return false
+	}
+	if path == "/" {
+		return true
+	}
+	if path[0] != '/' || path[len(path)-1] == '/' {
+		return false
+	}
+	partLen := 0
+	for i := 1; i < len(path); i++ {
+		c := path[i]
+		if c == '/' {
+			if partLen == 0 {
+				return false
+			}
+			partLen = 0
+			continue
+		}
+		letter := (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z')
+		digit := c >= '0' && c <= '9'
+		if !letter && !digit && c != '_' {
+			return false
+		}
+		partLen++
+	}
+	return partLen > 0
 }
