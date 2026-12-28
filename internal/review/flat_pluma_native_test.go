@@ -1,3 +1,5 @@
+//go:build !atspi_purego
+
 package review
 
 import (

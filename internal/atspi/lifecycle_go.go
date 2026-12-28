@@ -58,6 +58,7 @@ type GoAdapterConfig struct {
 	OnReset            func()
 	EventsChan         <-chan Event
 	OverflowFunc       func() uint64
+	ForegroundMonitor  GoForegroundMonitorConfig
 }
 
 type goCaptureKind uint8
@@ -115,8 +116,11 @@ type goAdapterRun struct {
 
 	signalQueue chan goQueuedSignal
 	requests    chan goCaptureRequest
+	wg          sync.WaitGroup
 	readerDone  chan struct{}
 	ownerDone   chan struct{}
+	fgDone      chan struct{}
+	titleDone   chan struct{}
 }
 
 // GoAdapter implements Backend using the pure-Go D-Bus provider, registry,
@@ -632,12 +636,19 @@ func (a *GoAdapter) Start(ctx context.Context) error {
 		ownerDone:       make(chan struct{}),
 	}
 
+	a.seedForegroundMonitor(ctx)
+	if err := ctx.Err(); err != nil {
+		run.cancel()
+		return errors.Join(err, cleanupPartial())
+	}
+
 	a.stateMu.Lock()
 	a.activeRun = run
 	a.stateMu.Unlock()
 
 	go a.runSignalReader(run)
 	go a.runOwner(run)
+	a.startForegroundMonitor(run)
 	return nil
 }
 
@@ -684,8 +695,8 @@ func (a *GoAdapter) Stop(ctx context.Context) error {
 
 	var errs []error
 	timedOut := false
-	for _, done := range []chan struct{}{run.readerDone, run.ownerDone} {
-		if timedOut {
+	for _, done := range []chan struct{}{run.readerDone, run.ownerDone, run.fgDone, run.titleDone} {
+		if done == nil || timedOut {
 			continue
 		}
 		select {
@@ -711,7 +722,10 @@ func (a *GoAdapter) Stop(ctx context.Context) error {
 	// If shutdown hit ctx.Done() before the goroutines exited, give them one
 	// more quick check after closing transports in case a close unblocked them.
 	if timedOut {
-		for _, done := range []chan struct{}{run.readerDone, run.ownerDone} {
+		for _, done := range []chan struct{}{run.readerDone, run.ownerDone, run.fgDone, run.titleDone} {
+			if done == nil {
+				continue
+			}
 			select {
 			case <-done:
 			default:
