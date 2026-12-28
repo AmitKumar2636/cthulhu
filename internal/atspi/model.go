@@ -69,7 +69,10 @@ type Snapshot struct {
 	TableRowText                        string
 	GUITable                            bool
 	CharacterCount                      int
-	EmbeddedObjectCount                 int
+	// DocumentTextDigest identifies bounded unnamed, noneditable text leaves
+	// for reading-position recovery without retaining the actual text.
+	DocumentTextDigest  [32]byte
+	EmbeddedObjectCount int
 	// TextChildren maps embedded-object characters to native child offsets.
 	// Captured for hypertext containers; nil leaves ordinary leaf traversal.
 	TextChildren []TextChild
@@ -307,7 +310,11 @@ type Event struct {
 	WindowMessage    string
 	NavigationEcho   bool
 	SnapshotDuration time.Duration
-	Type             string
+	// Captured is when the adapter queued the event for presentation. It
+	// carries the monotonic clock, so queue wait logging is not affected by
+	// wall clock changes.
+	Captured time.Time
+	Type     string
 	// NativeType retains the original AT-SPI type when an event is normalized.
 	// Presentation policies use the canonical Type.
 	NativeType string

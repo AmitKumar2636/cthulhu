@@ -35,6 +35,11 @@ var (
 	ErrObjectNotFound = errors.New("accessible object not found")
 	ErrStaleObject    = errors.New("stale accessible object")
 	ErrStaleSnapshot  = errors.New("accessible semantics require recapture")
+	// ErrDocumentRetired reports that the document a capture had to start
+	// from is itself defunct. No capture of that document can succeed again;
+	// only a replacement document can. It matches ErrStaleObject for callers
+	// that only distinguish staleness.
+	ErrDocumentRetired = fmt.Errorf("%w: document root is defunct", ErrStaleObject)
 )
 
 // TreeNode is an owned, immutable accessible snapshot and the identities of
@@ -73,11 +78,16 @@ type treeEntry struct {
 	geometryInvalid     bool
 	childrenInvalid     bool
 	childrenUnavailable bool
-	snapshot            Snapshot
-	children            []ObjectID
-	parent              ObjectID
-	hasParent           bool
-	generation          uint64
+	// childrenTrimmed records that a removed child was cut from children.
+	// The remaining order is still valid for navigation, but the provider may
+	// already hold a replacement whose insertion event has not arrived, so the
+	// next capture re-enumerates this parent instead of reusing the list.
+	childrenTrimmed bool
+	snapshot        Snapshot
+	children        []ObjectID
+	parent          ObjectID
+	hasParent       bool
+	generation      uint64
 }
 
 // partialTreeNodes truncates a capture interrupted mid-walk into a valid
@@ -118,6 +128,7 @@ func partialTreeNodes(nodes []TreeNode) ([]TreeNode, bool) {
 type AccessibleTree struct {
 	mu             sync.RWMutex
 	root           ObjectID
+	page           DocumentPage
 	nodes          map[ObjectID]treeEntry
 	nextGeneration uint64
 	documents      map[ObjectID]*documentData
@@ -144,6 +155,9 @@ func (tree *AccessibleTree) Replace(root ObjectID, nodes []TreeNode) error {
 
 	tree.mu.Lock()
 	defer tree.mu.Unlock()
+	if root != tree.root {
+		tree.page = DocumentPage{}
+	}
 	for id, entry := range next {
 		if current, ok := tree.nodes[id]; ok {
 			entry.generation = current.generation
@@ -164,6 +178,16 @@ func (tree *AccessibleTree) Replace(root ObjectID, nodes []TreeNode) error {
 	tree.revision++
 	tree.documents = tree.retainedDocumentsLocked()
 	return nil
+}
+
+// ChildrenSettled reports whether reference's child list reflects every
+// structural event received since capture. A trimmed or changed list can omit
+// a replacement the provider already exposes.
+func (tree *AccessibleTree) ChildrenSettled(reference ObjectReference) bool {
+	tree.mu.RLock()
+	defer tree.mu.RUnlock()
+	entry, err := tree.resolveLocked(reference)
+	return err == nil && !entry.childrenInvalid && !entry.childrenTrimmed
 }
 
 func (tree *AccessibleTree) Root() (ObjectReference, error) {
@@ -254,7 +278,7 @@ func (tree *AccessibleTree) nativeRefresh(root ObjectID) map[ObjectID]treeEntry 
 	dirty := false
 	nodes := make(map[ObjectID]treeEntry, len(tree.nodes))
 	for id, entry := range tree.nodes {
-		dirty = dirty || entry.snapshotInvalid || entry.childrenInvalid || entry.textInvalid || entry.geometryInvalid
+		dirty = dirty || entry.snapshotInvalid || entry.childrenInvalid || entry.textInvalid || entry.geometryInvalid || entry.childrenTrimmed
 		entry.children = append([]ObjectID(nil), entry.children...)
 		entry.text.Ranges = append([]TextRange(nil), entry.text.Ranges...)
 		nodes[id] = entry
@@ -414,9 +438,16 @@ func (tree *AccessibleTree) sibling(reference ObjectReference, direction int) (O
 func (tree *AccessibleTree) Invalidate(id ObjectID) int {
 	tree.mu.Lock()
 	defer tree.mu.Unlock()
+	return tree.invalidateLocked(id)
+}
+
+func (tree *AccessibleTree) invalidateLocked(id ObjectID) int {
 	entry, ok := tree.nodes[id]
 	if !ok {
 		return 0
+	}
+	if id == tree.root {
+		tree.page = DocumentPage{}
 	}
 	tree.documents = nil
 	if entry.hasParent {
@@ -424,6 +455,7 @@ func (tree *AccessibleTree) Invalidate(id ObjectID) int {
 		for index, childID := range parent.children {
 			if childID == id {
 				parent.children = append(parent.children[:index:index], parent.children[index+1:]...)
+				parent.childrenTrimmed = true
 				tree.nodes[entry.parent] = parent
 				tree.revision++
 				break
@@ -465,6 +497,7 @@ func (tree *AccessibleTree) InvalidateChildren(parentID ObjectID) int {
 	pending := append([]ObjectID(nil), parent.children...)
 	parent.children = nil
 	parent.childrenInvalid = true
+	parent.childrenTrimmed = parent.childrenTrimmed || len(pending) > 0
 	tree.nodes[parentID] = parent
 	tree.revision++
 	removed := 0
@@ -525,6 +558,210 @@ func (tree *AccessibleTree) markAncestorChildrenChanged(id ObjectID) int {
 		}
 		id = entry.parent
 	}
+}
+
+// maxMirrorEventRepairs bounds per-event attribute refresh intents emitted
+// directly from AccessibleTree without maintaining a duplicate MirrorState
+// shadow tree. When a parent has more derived-position siblings than this
+// cap, ApplyMirrorEvent collapses the intent to RepairRefetchChildren on the
+// parent.
+const maxMirrorEventRepairs = 1024
+
+func snapshotHasDerivedPosition(snapshot Snapshot) bool {
+	return snapshot.PositionInSet > 0 || snapshot.SetSize > 0
+}
+
+func (tree *AccessibleTree) isAncestorLocked(ancestor, id ObjectID) bool {
+	current := id
+	for steps := 0; steps < len(tree.nodes); steps++ {
+		if current == ancestor {
+			return true
+		}
+		entry, ok := tree.nodes[current]
+		if !ok || !entry.hasParent {
+			return false
+		}
+		current = entry.parent
+	}
+	return false
+}
+
+func (tree *AccessibleTree) emitDerivedSiblingRepairsLocked(repairs *[]Repair, seen map[Repair]struct{}, parentID ObjectID, parent treeEntry, exclude ObjectID) {
+	emitted := 0
+	for _, childID := range parent.children {
+		if childID == exclude {
+			continue
+		}
+		child, ok := tree.nodes[childID]
+		if !ok || !snapshotHasDerivedPosition(child.snapshot) {
+			continue
+		}
+		if emitted >= maxMirrorEventRepairs {
+			appendRepair(repairs, seen, RepairRefetchChildren, parentID.Path)
+			return
+		}
+		appendRepair(repairs, seen, RepairRefetchAttributes, childID.Path)
+		emitted++
+	}
+}
+
+// ApplyMirrorEvent applies a MirrorEvent directly to AccessibleTree as the
+// single source of truth and returns deduplicated, bounded Repair intents
+// without requiring a separate MirrorState shadow tree.
+func (tree *AccessibleTree) ApplyMirrorEvent(busName string, event MirrorEvent) []Repair {
+	tree.mu.Lock()
+	defer tree.mu.Unlock()
+	var repairs []Repair
+	seen := make(map[Repair]struct{})
+
+	switch event.Kind {
+	case EventChildrenAdd:
+		parentID := NewObjectID(busName, event.Path)
+		if !parentID.Valid() {
+			return nil
+		}
+		parent, ok := tree.nodes[parentID]
+		if !ok {
+			appendRepair(&repairs, seen, RepairRefetchChildren, parentID.Path)
+			return repairs
+		}
+		if !parent.childrenInvalid {
+			parent.childrenInvalid = true
+			tree.nodes[parentID] = parent
+			tree.revision++
+		}
+		childID := NewObjectID(busName, event.ChildPath)
+		if !childID.Valid() || childID == parentID || tree.isAncestorLocked(childID, parentID) {
+			appendRepair(&repairs, seen, RepairRefetchChildren, parentID.Path)
+			return repairs
+		}
+		if event.Index < 0 || event.Index > len(parent.children) {
+			appendRepair(&repairs, seen, RepairRefetchChildren, parentID.Path)
+		}
+		if child, exists := tree.nodes[childID]; !exists {
+			appendRepair(&repairs, seen, RepairFetchSubtree, childID.Path)
+		} else if child.hasParent && child.parent != parentID {
+			if oldParent, oldOK := tree.nodes[child.parent]; oldOK {
+				if !oldParent.childrenInvalid {
+					oldParent.childrenInvalid = true
+					tree.nodes[child.parent] = oldParent
+					tree.revision++
+				}
+				appendRepair(&repairs, seen, RepairRefetchChildren, child.parent.Path)
+				tree.emitDerivedSiblingRepairsLocked(&repairs, seen, child.parent, oldParent, childID)
+			}
+		}
+		tree.emitDerivedSiblingRepairsLocked(&repairs, seen, parentID, parent, childID)
+
+	case EventChildrenRemove:
+		parentID := NewObjectID(busName, event.Path)
+		if !parentID.Valid() {
+			return nil
+		}
+		parent, ok := tree.nodes[parentID]
+		if !ok {
+			appendRepair(&repairs, seen, RepairRefetchChildren, parentID.Path)
+			return repairs
+		}
+		childID := NewObjectID(busName, event.ChildPath)
+		found := -1
+		if childID.Valid() {
+			for index, candidate := range parent.children {
+				if candidate == childID {
+					found = index
+					break
+				}
+			}
+		}
+		if found < 0 || (event.Index >= 0 && event.Index != found) {
+			if !parent.childrenInvalid {
+				parent.childrenInvalid = true
+				tree.nodes[parentID] = parent
+				tree.revision++
+			}
+			appendRepair(&repairs, seen, RepairRefetchChildren, parentID.Path)
+			return repairs
+		}
+		tree.invalidateLocked(childID)
+		if updated, stillOK := tree.nodes[parentID]; stillOK {
+			tree.emitDerivedSiblingRepairsLocked(&repairs, seen, parentID, updated, ObjectID{})
+		}
+
+	case EventAddAccessible:
+		// AccessibleTree holds no separate AddAccessible staging pool; the
+		// paired EventChildrenAdd emits RepairFetchSubtree when needed.
+		return nil
+
+	case EventRemoveAccessible, EventStateDefunct:
+		id := NewObjectID(busName, event.Path)
+		if !id.Valid() {
+			return nil
+		}
+		entry, ok := tree.nodes[id]
+		if !ok {
+			return nil
+		}
+		parentID, hasParent := entry.parent, entry.hasParent
+		tree.invalidateLocked(id)
+		if hasParent {
+			if parent, parentOK := tree.nodes[parentID]; parentOK {
+				tree.emitDerivedSiblingRepairsLocked(&repairs, seen, parentID, parent, ObjectID{})
+			}
+		}
+
+	case EventDocumentLoadComplete:
+		id := NewObjectID(busName, event.Path)
+		if !id.Valid() {
+			return nil
+		}
+		if entry, ok := tree.nodes[id]; ok {
+			if !entry.snapshotInvalid || !entry.childrenInvalid || !entry.textInvalid {
+				entry.snapshotInvalid = true
+				entry.childrenInvalid = true
+				entry.textInvalid = true
+				tree.nodes[id] = entry
+				tree.revision++
+			}
+		}
+		appendRepair(&repairs, seen, RepairFetchSubtree, id.Path)
+
+	case EventTextChanged:
+		id := NewObjectID(busName, event.Path)
+		if !id.Valid() {
+			return nil
+		}
+		entry, ok := tree.nodes[id]
+		if !ok {
+			appendRepair(&repairs, seen, RepairRefetchChildren, id.Path)
+			return repairs
+		}
+		if !entry.textInvalid {
+			entry.textInvalid = true
+			tree.nodes[id] = entry
+			tree.revision++
+		}
+		appendRepair(&repairs, seen, RepairRefetchText, id.Path)
+
+	case EventPropertyChanged, EventStateChanged:
+		id := NewObjectID(busName, event.Path)
+		if !id.Valid() {
+			return nil
+		}
+		entry, ok := tree.nodes[id]
+		if !ok {
+			appendRepair(&repairs, seen, RepairFetchSubtree, id.Path)
+			return repairs
+		}
+		if !entry.snapshotInvalid {
+			entry.snapshotInvalid = true
+			tree.nodes[id] = entry
+			tree.revision++
+		}
+		if snapshotHasDerivedPosition(entry.snapshot) {
+			appendRepair(&repairs, seen, RepairRefetchAttributes, id.Path)
+		}
+	}
+	return repairs
 }
 
 func (tree *AccessibleTree) resolveLocked(reference ObjectReference) (treeEntry, error) {

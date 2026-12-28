@@ -406,3 +406,218 @@ func TestAccessibleTreeInvalidatedEmptyChildrenRequireRecapture(t *testing.T) {
 		t.Fatalf("recaptured child: %v %v %v", child, ok, err)
 	}
 }
+
+// A removal can arrive before the provider's insertion of a replacement.
+// The trimmed list stays readable, but the next capture must re-enumerate it.
+func TestAccessibleTreeRemovalMarksParentForReenumeration(t *testing.T) {
+	tree := testTree(t)
+	root, err := tree.Root()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !tree.ChildrenSettled(root) || tree.nativeRefresh(testID("/root")) != nil {
+		t.Fatal("fresh tree reported pending child changes")
+	}
+	tree.Invalidate(testID("/first"))
+	root, err = tree.Root()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if tree.ChildrenSettled(root) {
+		t.Fatal("trimmed parent reported a settled child list")
+	}
+	if first, ok, err := tree.FirstChild(root); err != nil || !ok || first.ID() != testID("/second") {
+		t.Fatalf("trimmed list no longer readable: %v %v %v", first, ok, err)
+	}
+	cache := tree.nativeRefresh(testID("/root"))
+	if entry := cache[testID("/root")]; !entry.childrenTrimmed {
+		t.Fatal("capture cache would reuse the trimmed child list")
+	}
+}
+
+func TestAccessibleTreeDocumentRetiredAndPageReset(t *testing.T) {
+	if !errors.Is(ErrDocumentRetired, ErrStaleObject) {
+		t.Fatalf("ErrDocumentRetired must wrap ErrStaleObject: %v", ErrDocumentRetired)
+	}
+	tree := testTree(t)
+	page := DocumentPage{Tab: testID("/tab"), URI: [32]byte{1, 2, 3}}
+	tree.SetDocumentPage(page)
+	if got := tree.DocumentPage(); got != page {
+		t.Fatalf("DocumentPage = %+v, want %+v", got, page)
+	}
+	// Replacing with the same root preserves DocumentPage.
+	if err := tree.Replace(testID("/root"), []TreeNode{
+		testNode("/root", "Window", testID("/first")),
+		testNode("/first", "First"),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if got := tree.DocumentPage(); got != page {
+		t.Fatalf("same-root Replace cleared DocumentPage: %+v", got)
+	}
+	// Replacing with a different root clears DocumentPage.
+	if err := tree.Replace(testID("/other"), []TreeNode{
+		testNode("/other", "Other"),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if got := tree.DocumentPage(); got != (DocumentPage{}) {
+		t.Fatalf("different-root Replace kept DocumentPage: %+v", got)
+	}
+	// Invalidating the root clears DocumentPage.
+	tree.SetDocumentPage(page)
+	tree.Invalidate(testID("/other"))
+	if got := tree.DocumentPage(); got != (DocumentPage{}) {
+		t.Fatalf("root Invalidate kept DocumentPage: %+v", got)
+	}
+}
+
+func TestAccessibleTreeInvalidateChildrenSetsTrimmedOnlyWhenNonEmpty(t *testing.T) {
+	tree := testTree(t)
+	empty, _ := tree.Reference(testID("/first"))
+	tree.InvalidateChildren(empty.ID())
+	cache := tree.nativeRefresh(testID("/root"))
+	if entry := cache[empty.ID()]; entry.childrenTrimmed {
+		t.Fatal("invalidating empty child list should not set childrenTrimmed")
+	}
+	root, _ := tree.Root()
+	tree.InvalidateChildren(root.ID())
+	cache = tree.nativeRefresh(testID("/root"))
+	if entry := cache[root.ID()]; !entry.childrenTrimmed {
+		t.Fatal("invalidating non-empty child list must set childrenTrimmed")
+	}
+	if tree.ChildrenSettled(root) {
+		t.Fatal("parent with invalidated non-empty children reported settled")
+	}
+}
+
+func TestAccessibleTreeApplyMirrorEvent(t *testing.T) {
+	item := func(path string, pos, size int) TreeNode {
+		n := testNode(path, path)
+		n.Snapshot.PositionInSet = pos
+		n.Snapshot.SetSize = size
+		return n
+	}
+	tree, err := NewAccessibleTree(testID("/root"), []TreeNode{
+		testNode("/root", "Root", testID("/list"), testID("/plain")),
+		testNode("/list", "List", testID("/item1"), testID("/item2")),
+		item("/item1", 1, 2),
+		item("/item2", 2, 2),
+		testNode("/plain", "Plain"),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Cycle guard: adding an ancestor as a child emits RepairRefetchChildren.
+	repairs := tree.ApplyMirrorEvent(":1.42", MirrorEvent{
+		Kind:      EventChildrenAdd,
+		Path:      "/list",
+		ChildPath: "/root",
+		Index:     0,
+	})
+	if len(repairs) != 1 || repairs[0] != (Repair{Kind: RepairRefetchChildren, Path: "/list"}) {
+		t.Fatalf("cycle add repairs = %+v", repairs)
+	}
+	listRef, _ := tree.Reference(testID("/list"))
+	if tree.ChildrenSettled(listRef) {
+		t.Fatal("list should be unsettled after EventChildrenAdd")
+	}
+
+	// Unknown added child emits RepairFetchSubtree plus derived sibling refreshes.
+	repairs = tree.ApplyMirrorEvent(":1.42", MirrorEvent{
+		Kind:      EventChildrenAdd,
+		Path:      "/list",
+		ChildPath: "/item3",
+		Index:     2,
+	})
+	want := []Repair{
+		{Kind: RepairFetchSubtree, Path: "/item3"},
+		{Kind: RepairRefetchAttributes, Path: "/item1"},
+		{Kind: RepairRefetchAttributes, Path: "/item2"},
+	}
+	if fmt.Sprint(repairs) != fmt.Sprint(want) {
+		t.Fatalf("add repairs = %+v, want %+v", repairs, want)
+	}
+
+	// Text change marks textInvalid and emits RepairRefetchText.
+	repairs = tree.ApplyMirrorEvent(":1.42", MirrorEvent{
+		Kind: EventTextChanged,
+		Path: "/plain",
+	})
+	if len(repairs) != 1 || repairs[0] != (Repair{Kind: RepairRefetchText, Path: "/plain"}) {
+		t.Fatalf("text change repairs = %+v", repairs)
+	}
+
+	// Property change on derived-position node invalidates snapshot and emits RepairRefetchAttributes.
+	repairs = tree.ApplyMirrorEvent(":1.42", MirrorEvent{
+		Kind: EventPropertyChanged,
+		Path: "/item1",
+	})
+	if len(repairs) != 1 || repairs[0] != (Repair{Kind: RepairRefetchAttributes, Path: "/item1"}) {
+		t.Fatalf("property change repairs = %+v", repairs)
+	}
+	if _, err := tree.Reference(testID("/item1")); err != nil {
+		t.Fatal(err)
+	}
+	item1Ref, _ := tree.Reference(testID("/item1"))
+	if _, err := tree.Resolve(item1Ref); !errors.Is(err, ErrStaleSnapshot) {
+		t.Fatalf("item1 resolve = %v, want ErrStaleSnapshot", err)
+	}
+
+	// Matched removal trims parent, removes subtree, and emits remaining derived sibling repair.
+	repairs = tree.ApplyMirrorEvent(":1.42", MirrorEvent{
+		Kind:      EventChildrenRemove,
+		Path:      "/list",
+		ChildPath: "/item1",
+		Index:     0,
+	})
+	if len(repairs) != 1 || repairs[0] != (Repair{Kind: RepairRefetchAttributes, Path: "/item2"}) {
+		t.Fatalf("remove repairs = %+v", repairs)
+	}
+	if _, err := tree.Reference(testID("/item1")); !errors.Is(err, ErrObjectNotFound) {
+		t.Fatalf("removed item1 still present: %v", err)
+	}
+	if cache := tree.nativeRefresh(testID("/root")); !cache[testID("/list")].childrenTrimmed {
+		t.Fatal("removed child did not mark list childrenTrimmed")
+	}
+
+	// EventStateDefunct invalidates node and notifies derived siblings if any.
+	repairs = tree.ApplyMirrorEvent(":1.42", MirrorEvent{
+		Kind: EventStateDefunct,
+		Path: "/item2",
+	})
+	if len(repairs) != 0 {
+		t.Fatalf("defunct last item repairs = %+v, want none", repairs)
+	}
+	if _, err := tree.Reference(testID("/item2")); !errors.Is(err, ErrObjectNotFound) {
+		t.Fatalf("defunct item2 still present: %v", err)
+	}
+
+	// Bounded repair cap collapses sibling refreshes to RepairRefetchChildren.
+	const count = maxMirrorEventRepairs + 5
+	nodes := make([]TreeNode, 0, count+1)
+	children := make([]ObjectID, 0, count)
+	for i := range count {
+		path := fmt.Sprintf("/i%d", i)
+		children = append(children, testID(path))
+		nodes = append(nodes, item(path, i+1, count))
+	}
+	nodes = append(nodes, testNode("/big", "Big", children...))
+	bigTree, err := NewAccessibleTree(testID("/big"), nodes)
+	if err != nil {
+		t.Fatal(err)
+	}
+	repairs = bigTree.ApplyMirrorEvent(":1.42", MirrorEvent{
+		Kind:      EventChildrenAdd,
+		Path:      "/big",
+		ChildPath: "/new",
+		Index:     0,
+	})
+	if len(repairs) != maxMirrorEventRepairs+2 {
+		t.Fatalf("bounded repairs len = %d, want %d", len(repairs), maxMirrorEventRepairs+2)
+	}
+	if last := repairs[len(repairs)-1]; last != (Repair{Kind: RepairRefetchChildren, Path: "/big"}) {
+		t.Fatalf("final bounded repair = %+v, want RepairRefetchChildren on /big", last)
+	}
+}

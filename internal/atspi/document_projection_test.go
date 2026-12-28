@@ -272,7 +272,7 @@ func TestSnapshotEqualCoversAllFields(t *testing.T) {
 		"TableRowCount", "TableColumnCount", "TableName", "TablePath", "TableRowIndex",
 		"TableColumnIndex", "TablePositionKnown", "TableRowSpan", "TableColumnSpan",
 		"TableRowHeaders", "TableColumnHeaders", "TableRowText", "GUITable", "CharacterCount",
-		"EmbeddedObjectCount", "TextChildren", "SelectionStart", "SelectionEnd", "SelectionText",
+		"DocumentTextDigest", "EmbeddedObjectCount", "TextChildren", "SelectionStart", "SelectionEnd", "SelectionText",
 		"CompletionPrefixCharacter", "CaretWord", "CaretWordStart", "CaretWordEnd", "Visible",
 		"Showing", "StatesKnown", "Active", "Focusable", "Focused", "HasPopup", "HeadingLevel",
 		"Checkable", "Checked", "Defunct", "Editable", "EditableRoot", "ReadOnlyCombo",

@@ -39,6 +39,36 @@ type DocumentContext struct {
 	Ancestors []Snapshot
 }
 
+// DocumentPage identifies a page within its native browser tab for restoring
+// a reading position after the browser creates a new accessibility tree.
+// The digest keeps the page URI out of retained reading state.
+type DocumentPage struct {
+	Tab ObjectID
+	URI [32]byte
+}
+
+func (tree *AccessibleTree) DocumentPage() DocumentPage {
+	tree.mu.RLock()
+	defer tree.mu.RUnlock()
+	return tree.page
+}
+
+// SetDocumentPage records the native browser tab and page URI digest for the
+// current tree root. It is cleared automatically when Replace installs a
+// different root or when the root is invalidated. Changing the page drops
+// cached document views and advances the tree revision so views from a prior
+// page are never retained or served by the validation fast path.
+func (tree *AccessibleTree) SetDocumentPage(page DocumentPage) {
+	tree.mu.Lock()
+	defer tree.mu.Unlock()
+	if tree.page == page {
+		return
+	}
+	tree.page = page
+	tree.revision++
+	tree.documents = nil
+}
+
 // IsWebDocumentRole follows the shared Python web script's document roles.
 // Generic text/spreadsheet documents must not enable browser key handling.
 func IsWebDocumentRole(role string) bool {
@@ -136,7 +166,7 @@ func (tree *AccessibleTree) DocumentView(ctx context.Context, reference ObjectRe
 	if err := tree.validateDocumentRangeLocked(ctx, view, 0, len(view.Nodes)-1); err != nil {
 		return DocumentSnapshot{}, err
 	}
-	if view.data != nil {
+	if view.data != nil && !view.data.trimmed {
 		view.data.validated, view.data.validRevision = true, tree.revision
 	}
 	return view, nil
@@ -171,6 +201,7 @@ func (tree *AccessibleTree) navigationDocumentLocked(ctx context.Context, refere
 	}
 	result := DocumentSnapshot{Context: owner, Nodes: make([]DocumentNode, 0, capacity), Complete: true}
 	clean := true
+	trimmed := false
 	type pendingNode struct {
 		id     ObjectID
 		hidden bool
@@ -190,9 +221,14 @@ func (tree *AccessibleTree) navigationDocumentLocked(ctx context.Context, refere
 		// A snapshot built from entirely clean entries is validated at
 		// this revision by construction; any later write or invalidation
 		// advances tree.revision and revokes that, exactly as DocumentView
-		// records after its full validation pass.
-		if entry.snapshotInvalid || entry.childrenInvalid || entry.textInvalid || entry.geometryInvalid {
+		// records after its full validation pass. A trimmed child list
+		// keeps clean false so ValidateDocumentCaretRange never skips its
+		// lost-children crossing guard via the revision fast path.
+		if entry.snapshotInvalid || entry.childrenInvalid || entry.textInvalid || entry.geometryInvalid || entry.childrenTrimmed {
 			clean = false
+		}
+		if entry.childrenTrimmed {
+			trimmed = true
 		}
 		if entry.childrenUnavailable {
 			result.Complete = false
@@ -218,6 +254,8 @@ func (tree *AccessibleTree) navigationDocumentLocked(ctx context.Context, refere
 	}
 	result.data = newDocumentData(result.Nodes)
 	result.data.complete = result.Complete
+	result.data.page = tree.page
+	result.data.trimmed = trimmed
 	if clean {
 		result.data.validated, result.data.validRevision = true, tree.revision
 	}

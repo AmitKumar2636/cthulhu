@@ -6,6 +6,7 @@ package atspi
 
 import (
 	"context"
+	"fmt"
 	"maps"
 	"reflect"
 	"slices"
@@ -25,6 +26,14 @@ type documentData struct {
 	// keep the flag they were built with; a later complete capture
 	// builds new data instead of flipping it.
 	complete bool
+	// page records the tree's DocumentPage when this view was built.
+	// Retention drops the view whenever the tree's DocumentPage changes.
+	page DocumentPage
+	// trimmed records that some node in this view's subtree had
+	// childrenTrimmed set when the view was built. Retained views never
+	// carry trimmed data, and validation never takes the revision fast
+	// path for a trimmed view so the lost-children guard always runs.
+	trimmed bool
 	// validRevision is the tree revision at the last full validation.
 	validRevision uint64
 	validated     bool
@@ -44,7 +53,9 @@ type documentData struct {
 // (SameContent), so those caches survive; its entries in the new tree are
 // clean by construction, so it is validated at the new revision. Any
 // difference — identity, generation, snapshot, geometry, text, children,
-// hidden or parent-editable derivation — drops only that document.
+// hidden or parent-editable derivation, DocumentPage, Complete flag, or any
+// trimmed child list (childrenTrimmed on old view or new entries) — drops
+// only that document.
 // Called from Replace with the tree lock held and tree.nodes already
 // pointing at the new entries.
 func (tree *AccessibleTree) retainedDocumentsLocked() map[ObjectID]*documentData {
@@ -70,7 +81,7 @@ func (tree *AccessibleTree) retainedDocumentsLocked() map[ObjectID]*documentData
 // each rebuilt node against the retained one. It stops at the first
 // difference.
 func (tree *AccessibleTree) documentUnchangedLocked(topLevel ObjectID, data *documentData) bool {
-	if data.nodes[0].Reference.ID() != topLevel {
+	if data.trimmed || data.page != tree.page || data.nodes[0].Reference.ID() != topLevel {
 		return false
 	}
 	type pendingNode struct {
@@ -79,6 +90,7 @@ func (tree *AccessibleTree) documentUnchangedLocked(topLevel ObjectID, data *doc
 	}
 	pending := []pendingNode{{id: topLevel}}
 	index := 0
+	complete := true
 	for len(pending) > 0 {
 		if index >= len(data.nodes) {
 			return false
@@ -87,8 +99,11 @@ func (tree *AccessibleTree) documentUnchangedLocked(topLevel ObjectID, data *doc
 		next := pending[last]
 		pending = pending[:last]
 		entry, present := tree.nodes[next.id]
-		if !present {
+		if !present || entry.childrenTrimmed {
 			return false
+		}
+		if entry.childrenUnavailable {
+			complete = false
 		}
 		hidden := next.hidden || entry.geometry.VisibilityKnown && !entry.geometry.Visible
 		parentEditable := false
@@ -115,7 +130,7 @@ func (tree *AccessibleTree) documentUnchangedLocked(topLevel ObjectID, data *doc
 			pending = append(pending, pendingNode{entry.children[i], hidden})
 		}
 	}
-	return index == len(data.nodes)
+	return complete == data.complete && index == len(data.nodes)
 }
 
 // snapshotEqual compares every Snapshot field without reflection.
@@ -176,6 +191,7 @@ func snapshotEqual(a, b Snapshot) bool {
 		a.TableRowText == b.TableRowText &&
 		a.GUITable == b.GUITable &&
 		a.CharacterCount == b.CharacterCount &&
+		a.DocumentTextDigest == b.DocumentTextDigest &&
 		a.EmbeddedObjectCount == b.EmbeddedObjectCount &&
 		slices.Equal(a.TextChildren, b.TextChildren) &&
 		a.SelectionStart == b.SelectionStart &&
@@ -331,7 +347,7 @@ func documentEntryErrorTolerating(entry treeEntry, tolerateText bool) error {
 	case entry.childrenInvalid && !tolerateText:
 		return ErrIncompleteTree
 	case entry.textInvalid && !tolerateText:
-		return ErrStaleText
+		return fmt.Errorf("%w: text of %s %s changed", ErrStaleText, entry.snapshot.Role, entry.snapshot.Path)
 	case entry.geometryInvalid && !tolerateText:
 		return ErrStaleGeometry
 	}
@@ -350,15 +366,29 @@ func (tree *AccessibleTree) ValidateDocumentRange(ctx context.Context, document 
 
 // ValidateDocumentCaretRange is ValidateDocumentRange for caret movement,
 // whose text and line bounds are read live from the provider during the
-// move. Text, geometry, and child-order staleness along the path therefore
-// does not force a recapture first; on constantly ticking pages some
-// traversed counter is always mid-update, and strict validation could
-// never commit a move no matter how often it recaptured. Endpoints remain
+// move. Text and geometry staleness along the path therefore does not force
+// a recapture first; on constantly ticking pages some traversed counter is
+// always mid-update. Child-order staleness is tolerated on endpoints with
+// intact child lists and on containers that hold the starting point, but not
+// on an object the move enters or steps over: its unknown children could hold
+// text the move would skip. ValidateDocumentCaretRangeLive tolerates order
+// changes when the old child list is still available. Endpoints remain
 // generation-checked, and structural navigation keeps strict validation.
 func (tree *AccessibleTree) ValidateDocumentCaretRange(ctx context.Context, document DocumentSnapshot, from, to int) error {
 	tree.mu.RLock()
 	defer tree.mu.RUnlock()
 	return tree.validateDocumentPathLocked(ctx, document, from, to, from != to, true)
+}
+
+// ValidateDocumentCaretRangeLive is the last resort after a fresh capture
+// is already marked changed again: a page rewriting text on every frame. It
+// keeps identity and semantic checks but no longer requires settled text or
+// hypertext offsets; the move reads every endpoint live from the provider.
+// Refusing to move at all would strand the reader on such a page.
+func (tree *AccessibleTree) ValidateDocumentCaretRangeLive(ctx context.Context, document DocumentSnapshot, from, to int) error {
+	tree.mu.RLock()
+	defer tree.mu.RUnlock()
+	return tree.validateDocumentPathLocked(ctx, document, from, to, false, true)
 }
 
 // ValidateDocumentOrder also checks ancestor child order when a structural
@@ -387,7 +417,9 @@ func (tree *AccessibleTree) validateDocumentPathLocked(ctx context.Context, docu
 	// from entirely clean entries) at the current tree revision, and
 	// every entry write or invalidation since then would have advanced
 	// the revision. DocumentView's cache relies on the same invariant.
-	if document.data.validated && document.data.validRevision == tree.revision {
+	// Trimmed views never take this shortcut so the lost-children guard
+	// below is always evaluated.
+	if document.data.validated && document.data.validRevision == tree.revision && !document.data.trimmed {
 		return nil
 	}
 	// Ancestor checks depend only on the ancestor and this call's flags, and
@@ -408,6 +440,17 @@ func (tree *AccessibleTree) validateDocumentPathLocked(ctx context.Context, docu
 		}
 		if err := documentEntryErrorTolerating(entry, tolerateText); err != nil {
 			return err
+		}
+		crossed := index != from && index != to
+		lostChildren := entry.childrenTrimmed && len(entry.children) == 0 && index < max(from, to)
+		if tolerateText && (lostChildren || entry.childrenInvalid && crossed && (requireOrder || len(entry.children) == 0)) {
+			// A caret move may step over text that changed, but never over
+			// a container whose children are unknown: a feed whose posts were
+			// all replaced has none in this view, and crossing it would skip
+			// every post. The live fallback, which runs only after a fresh
+			// capture is already changed again, tolerates unsettled order only
+			// when the captured child list still exists.
+			return fmt.Errorf("%w: children of %s %s changed", ErrIncompleteTree, entry.snapshot.Role, entry.snapshot.Path)
 		}
 		if err := tree.validateDocumentRowLocked(document, node.Reference.ID(), tolerateText); err != nil {
 			return err
@@ -435,7 +478,7 @@ func (tree *AccessibleTree) validateDocumentPathLocked(ctx context.Context, docu
 			// offsets decide which ranges exist, so tolerating a hypertext
 			// insertion would silently skip the inserted text.
 			if requireOrder && entry.textInvalid && len(entry.snapshot.TextChildren) != 0 {
-				return ErrStaleText
+				return fmt.Errorf("%w: hypertext of %s %s changed", ErrStaleText, entry.snapshot.Role, ancestorID.Path)
 			}
 			if err := tree.validateDocumentRowLocked(document, entry.snapshot.ID(), tolerateText); err != nil {
 				return err

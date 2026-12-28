@@ -7,6 +7,7 @@ package atspi
 import (
 	"context"
 	"errors"
+	"strings"
 	"sync"
 	"testing"
 )
@@ -126,7 +127,12 @@ func TestValidateDocumentCaretRangeToleratesTextAndGeometryStaleness(t *testing.
 		{"text", func(tree *AccessibleTree) { tree.InvalidateText(testID("/link")) }, nil, ErrStaleText},
 		{"geometry", func(tree *AccessibleTree) { tree.InvalidateGeometry(testID("/inner")) }, nil, ErrStaleGeometry},
 		{"semantics", func(tree *AccessibleTree) { tree.InvalidateSnapshot(testID("/link")) }, ErrStaleSnapshot, ErrStaleSnapshot},
-		{"children", func(tree *AccessibleTree) { tree.MarkChildrenChanged(testID("/inner")) }, nil, ErrIncompleteTree},
+		// The move from the heading enters /inner, whose children are
+		// unknown: new text there would be skipped without a recapture.
+		{"children", func(tree *AccessibleTree) { tree.MarkChildrenChanged(testID("/inner")) }, ErrIncompleteTree, ErrIncompleteTree},
+		// The containing document's child order matters only to strict moves.
+		{"container children", func(tree *AccessibleTree) { tree.MarkChildrenChanged(testID("/doc")) }, nil, ErrIncompleteTree},
+		{"endpoint children", func(tree *AccessibleTree) { tree.MarkChildrenChanged(testID("/heading")) }, nil, ErrIncompleteTree},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			tree, _ := NewAccessibleTree(testID("/root"), documentTestNodes())
@@ -143,8 +149,192 @@ func TestValidateDocumentCaretRangeToleratesTextAndGeometryStaleness(t *testing.
 			if err := tree.ValidateDocumentRange(context.Background(), view, heading, len(view.Nodes)-1); !errors.Is(err, test.wantStrict) {
 				t.Fatalf("strict validation changed: %v, want %v", err, test.wantStrict)
 			}
+			// The live fallback runs after a fresh capture already changed
+			// again. It keeps identity and semantic checks only.
+			wantLive := test.want
+			if errors.Is(wantLive, ErrIncompleteTree) {
+				wantLive = nil
+			}
+			if err := tree.ValidateDocumentCaretRangeLive(context.Background(), view, heading, len(view.Nodes)-1); !errors.Is(err, wantLive) {
+				t.Fatalf("live caret validation: %v, want %v", err, wantLive)
+			}
 		})
 	}
+}
+
+// A feed whose posts were all replaced keeps its own identity but has no
+// children in a view rebuilt before the next capture. A caret move past it
+// must recapture rather than skip every post.
+func TestValidateDocumentCaretRangeRefusesToCrossUnknownChildren(t *testing.T) {
+	node := func(path, role string, children ...ObjectID) TreeNode {
+		n := testNode(path, path, children...)
+		n.Snapshot.Role = role
+		return n
+	}
+	makeTree := func() *AccessibleTree {
+		tree, err := NewAccessibleTree(testID("/doc"), []TreeNode{
+			node("/doc", "document web", testID("/start"), testID("/feed"), testID("/more")),
+			node("/start", "heading"),
+			node("/feed", "section", testID("/post")),
+			node("/post", "article"),
+			node("/more", "push button"),
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return tree
+	}
+	for _, tc := range []struct {
+		name       string
+		invalidate func(*AccessibleTree)
+	}{
+		{"InvalidateChildren", func(tree *AccessibleTree) { tree.InvalidateChildren(testID("/feed")) }},
+		{"InvalidateOnlyChild", func(tree *AccessibleTree) { tree.Invalidate(testID("/post")) }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tree := makeTree()
+			tc.invalidate(tree)
+			start, _ := tree.Reference(testID("/start"))
+			view, err := tree.NavigationDocument(context.Background(), start)
+			if err != nil {
+				t.Fatal(err)
+			}
+			from, _ := view.Index(testID("/start"))
+			to, found := view.Index(testID("/more"))
+			if !found || to != from+2 {
+				t.Fatalf("rebuilt view should hold start, empty feed and button: %+v", view.Nodes)
+			}
+			if tc.name == "InvalidateOnlyChild" {
+				// Even DocumentView must not arm the revision fast path for a trimmed view.
+				if docView, err := tree.DocumentView(context.Background(), start); err != nil {
+					t.Fatalf("DocumentView on trimmed tree: %v", err)
+				} else if err := tree.ValidateDocumentCaretRange(context.Background(), docView, from, to); !errors.Is(err, ErrIncompleteTree) {
+					t.Fatalf("DocumentView fast path bypassed lost-children guard: %v", err)
+				}
+			}
+			if err := tree.ValidateDocumentCaretRange(context.Background(), view, from, to); !errors.Is(err, ErrIncompleteTree) {
+				t.Fatalf("caret move over a feed with unknown children: %v, want %v", err, ErrIncompleteTree)
+			}
+			if err := tree.ValidateDocumentCaretRange(context.Background(), view, to, from); !errors.Is(err, ErrIncompleteTree) {
+				t.Fatalf("backward caret move over a feed with unknown children: %v, want %v", err, ErrIncompleteTree)
+			}
+			if err := tree.ValidateDocumentCaretRangeLive(context.Background(), view, from, to); !errors.Is(err, ErrIncompleteTree) {
+				t.Fatalf("live fallback over a feed with unknown children: %v, want %v", err, ErrIncompleteTree)
+			}
+			for _, validate := range []func(context.Context, DocumentSnapshot, int, int) error{tree.ValidateDocumentCaretRange, tree.ValidateDocumentCaretRangeLive} {
+				if err := validate(context.Background(), view, from+1, to); !errors.Is(err, ErrIncompleteTree) {
+					t.Fatalf("leaving a feed with an unknown child list: %v, want %v", err, ErrIncompleteTree)
+				}
+			}
+			if err := tree.ValidateDocumentCaretRange(context.Background(), view, to, to); err != nil {
+				t.Fatalf("staying on the button: %v", err)
+			}
+		})
+	}
+}
+
+func TestValidateDocumentHypertextAncestorGuardIncludesRoleAndPath(t *testing.T) {
+	node := func(path, role string, children ...ObjectID) TreeNode {
+		n := testNode(path, path, children...)
+		n.Snapshot.Role = role
+		return n
+	}
+	para := node("/para", "paragraph", testID("/link"))
+	para.Snapshot.TextChildren = []TextChild{{Offset: 0, Child: testID("/link")}}
+	tree, err := NewAccessibleTree(testID("/doc"), []TreeNode{
+		node("/doc", "document web", testID("/para"), testID("/after")),
+		para,
+		node("/link", "link"),
+		node("/after", "heading"),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	linkRef, _ := tree.Reference(testID("/link"))
+	view, err := tree.NavigationDocument(context.Background(), linkRef)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tree.InvalidateText(testID("/para"))
+	from, _ := view.Index(testID("/link"))
+	to, _ := view.Index(testID("/after"))
+	err = tree.ValidateDocumentCaretRange(context.Background(), view, from, to)
+	if !errors.Is(err, ErrStaleText) || !strings.Contains(err.Error(), "paragraph") || !strings.Contains(err.Error(), "/para") {
+		t.Fatalf("hypertext guard error = %v, want ErrStaleText naming paragraph /para", err)
+	}
+	if err := tree.ValidateDocumentCaretRangeLive(context.Background(), view, from, to); err != nil {
+		t.Fatalf("live fallback should tolerate hypertext textInvalid: %v", err)
+	}
+}
+
+func TestRetainedDocumentsDropsOnPageTrimOrCompleteChange(t *testing.T) {
+	refFor := func(tree *AccessibleTree) ObjectReference {
+		ref, err := tree.Reference(testID("/heading"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return ref
+	}
+
+	t.Run("DocumentPage change drops view", func(t *testing.T) {
+		tree, _ := NewAccessibleTree(testID("/root"), documentTestNodes())
+		ref := refFor(tree)
+		view, _ := tree.NavigationDocument(context.Background(), ref)
+		tree.SetDocumentPage(DocumentPage{Tab: testID("/tab"), URI: [32]byte{9}})
+		after, _ := tree.NavigationDocument(context.Background(), ref)
+		if after.SameContent(view) {
+			t.Fatal("SetDocumentPage retained old document view")
+		}
+		if err := tree.ValidateDocumentRange(context.Background(), view, 0, 0); !errors.Is(err, ErrStaleObject) {
+			t.Fatalf("old view survived DocumentPage change: %v", err)
+		}
+	})
+
+	t.Run("Complete flag change drops view", func(t *testing.T) {
+		partial := documentTestNodes()
+		for i := range partial {
+			if partial[i].Snapshot.ID() == testID("/inner") {
+				partial[i].ChildrenUnavailable = true
+			}
+		}
+		tree, _ := NewAccessibleTree(testID("/root"), partial)
+		ref := refFor(tree)
+		view, _ := tree.NavigationDocument(context.Background(), ref)
+		if view.Complete {
+			t.Fatal("expected partial document view")
+		}
+		if err := tree.Replace(testID("/root"), documentTestNodes()); err != nil {
+			t.Fatal(err)
+		}
+		after, _ := tree.NavigationDocument(context.Background(), ref)
+		if !after.Complete || after.SameContent(view) {
+			t.Fatalf("Replace retained partial view when Complete changed: complete=%v same=%v", after.Complete, after.SameContent(view))
+		}
+	})
+
+	t.Run("trimmed view is never retained on Replace", func(t *testing.T) {
+		tree, _ := NewAccessibleTree(testID("/root"), documentTestNodes())
+		tree.Invalidate(testID("/link"))
+		ref := refFor(tree)
+		trimmedView, _ := tree.NavigationDocument(context.Background(), ref)
+		// Replace with the exact same surviving topology (without /link).
+		nodes := []TreeNode{
+			testNode("/root", "Root", testID("/doc")),
+			testNode("/doc", "Doc", testID("/heading"), testID("/inner")),
+			testNode("/heading", "Heading"),
+			testNode("/inner", "Inner"),
+		}
+		nodes[1].Snapshot.Role = "document web"
+		nodes[2].Snapshot.Role = "heading"
+		nodes[3].Snapshot.Role = "section"
+		if err := tree.Replace(testID("/root"), nodes); err != nil {
+			t.Fatal(err)
+		}
+		after, _ := tree.NavigationDocument(context.Background(), ref)
+		if after.SameContent(trimmedView) {
+			t.Fatal("Replace retained a view built from trimmed children")
+		}
+	})
 }
 
 func TestNavigationDocumentRejectsRetiredViewsAndCanceledMoves(t *testing.T) {

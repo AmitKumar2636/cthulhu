@@ -1,0 +1,607 @@
+// Copyright (c) 2026 Storm Dragon
+// Authors: Storm Dragon, Angus Kola
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+package atspi
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"time"
+)
+
+// ErrProviderGenerationChanged indicates that an AT-SPI provider's ownership
+// generation changed while a tree capture was in progress, invalidating the
+// in-flight walk.
+var ErrProviderGenerationChanged = errors.New("AT-SPI provider generation changed during capture")
+
+// GoNodeData holds the pure-Go metadata for a single accessible node returned
+// by a GoNodeFetcher.
+type GoNodeData struct {
+	ID                  ObjectID
+	Generation          uint64
+	Snapshot            Snapshot
+	Children            []ObjectID
+	ChildrenUnavailable bool
+	Geometry            Geometry
+	Text                VisibleText
+}
+
+// GoNodeFetcher reads accessible node state from a pure-Go provider backend.
+type GoNodeFetcher interface {
+	FetchNode(ctx context.Context, id ObjectID, opts GoCaptureOptions) (GoNodeData, error)
+	ProviderGeneration(busName string) uint64
+}
+
+// GoCachedNode carries a previously captured node and its per-field
+// invalidation flags for incremental recapture.
+type GoCachedNode struct {
+	Node                GoNodeData
+	SnapshotInvalid     bool
+	TextInvalid         bool
+	GeometryInvalid     bool
+	ChildrenInvalid     bool
+	ChildrenUnavailable bool
+	ChildrenTrimmed     bool
+}
+
+// GoCaptureOptions configures one bounded iterative DFS tree capture.
+type GoCaptureOptions struct {
+	Root              ObjectID
+	ReviewBusName     string
+	Document          bool
+	DocumentText      bool
+	MaxNodes          int
+	PrepareCache      func(ctx context.Context, root ObjectID) error
+	IsChildrenSettled func(ObjectID) bool
+	RecordStage       func(stage string, id ObjectID, duration time.Duration)
+}
+
+// GoCaptureResult is the owned output of one GoTreeCapturer.Capture call.
+type GoCaptureResult struct {
+	Root         ObjectID
+	Nodes        []TreeNode
+	Cached       map[ObjectID]GoCachedNode
+	Generation   uint64
+	Partial      bool
+	Retried      bool
+	StaleParents []ObjectID
+}
+
+// GoTreeCapturer builds validated, cycle-free AccessibleTree node slices via
+// bounded iterative DFS with incremental cache reuse, a single stale-parent
+// retry, and honest partial-prefix reporting for semantic document captures.
+type GoTreeCapturer struct {
+	Fetcher GoNodeFetcher
+}
+
+// NewGoTreeCapturer constructs a GoTreeCapturer backed by fetcher.
+func NewGoTreeCapturer(fetcher GoNodeFetcher) *GoTreeCapturer {
+	return &GoTreeCapturer{Fetcher: fetcher}
+}
+
+// GoSnapshotNodeFetcher adapts a *GoSnapshotFetcher to GoNodeFetcher for
+// GoTreeCapturer.
+type GoSnapshotNodeFetcher struct {
+	Fetcher *GoSnapshotFetcher
+}
+
+// NewGoSnapshotNodeFetcher wraps fetcher as a GoNodeFetcher.
+func NewGoSnapshotNodeFetcher(fetcher *GoSnapshotFetcher) *GoSnapshotNodeFetcher {
+	return &GoSnapshotNodeFetcher{Fetcher: fetcher}
+}
+
+// ProviderGeneration returns the current ownership generation for busName.
+// If the provider has not yet been registered, EnsureProvider initializes it
+// at generation 1 without issuing D-Bus traffic so Capture records a stable
+// baseline before its first BatchProvider call.
+func (a *GoSnapshotNodeFetcher) ProviderGeneration(busName string) uint64 {
+	if a == nil || a.Fetcher == nil || a.Fetcher.Registry == nil || busName == "" {
+		return 0
+	}
+	if gen, ok := a.Fetcher.Registry.Generation(busName); ok {
+		return gen
+	}
+	info, err := a.Fetcher.Registry.EnsureProvider(busName)
+	if err != nil {
+		return 0
+	}
+	return info.Generation
+}
+
+// FetchNode delegates to the underlying GoSnapshotFetcher and projects the
+// result into GoNodeData, including Snapshot.DocumentTextDigest and Geometry.
+func (a *GoSnapshotNodeFetcher) FetchNode(ctx context.Context, id ObjectID, opts GoCaptureOptions) (GoNodeData, error) {
+	if a == nil || a.Fetcher == nil {
+		return GoNodeData{}, errors.New("AT-SPI Go snapshot fetcher is nil")
+	}
+	reviewOnly := !opts.Document && opts.ReviewBusName != ""
+	snapOpts := GoSnapshotOptions{
+		IncludeBounds:           reviewOnly,
+		IncludeDocumentMetadata: opts.Document,
+		IncludeText:             !opts.Document || opts.DocumentText,
+	}
+	res, err := a.Fetcher.FetchNode(ctx, id, snapOpts)
+	snap := res.Snapshot
+	snap.DocumentTextDigest = res.DocumentTextDigest
+	data := GoNodeData{
+		ID:                  res.ID,
+		Generation:          res.Generation,
+		Snapshot:            snap,
+		Children:            append([]ObjectID(nil), res.Children...),
+		ChildrenUnavailable: res.ChildrenUnavailable,
+	}
+	if snap.StatesKnown {
+		geom := Geometry{
+			VisibilityKnown: true,
+			Visible:         snap.Visible,
+			Showing:         snap.Showing,
+		}
+		if res.BoundsValid && snap.Visible && snap.Showing && res.Bounds.Valid() {
+			geom.Bounds = res.Bounds
+			geom.BoundsKnown = true
+		}
+		data.Geometry = geom
+	}
+	if err != nil {
+		if errors.Is(err, ErrSnapshotGenerationMismatch) {
+			return data, fmt.Errorf("%w: %w", ErrProviderGenerationChanged, err)
+		}
+		return data, err
+	}
+	return data, nil
+}
+
+// CachedNodesFromTree copies tree entries and their invalidation/trimmed flags
+// into a GoCachedNode map for incremental GoTreeCapturer.Capture.
+func CachedNodesFromTree(tree *AccessibleTree) map[ObjectID]GoCachedNode {
+	if tree == nil {
+		return nil
+	}
+	tree.mu.RLock()
+	defer tree.mu.RUnlock()
+	if len(tree.nodes) == 0 {
+		return nil
+	}
+	out := make(map[ObjectID]GoCachedNode, len(tree.nodes))
+	for id, entry := range tree.nodes {
+		text := entry.text
+		text.Ranges = append([]TextRange(nil), entry.text.Ranges...)
+		out[id] = GoCachedNode{
+			Node: GoNodeData{
+				ID:                  id,
+				Snapshot:            entry.snapshot,
+				Children:            append([]ObjectID(nil), entry.children...),
+				ChildrenUnavailable: entry.childrenUnavailable,
+				Geometry:            entry.geometry,
+				Text:                text,
+			},
+			SnapshotInvalid:     entry.snapshotInvalid,
+			TextInvalid:         entry.textInvalid,
+			GeometryInvalid:     entry.geometryInvalid,
+			ChildrenInvalid:     entry.childrenInvalid,
+			ChildrenUnavailable: entry.childrenUnavailable,
+			ChildrenTrimmed:     entry.childrenTrimmed,
+		}
+	}
+	return out
+}
+
+// IsChildrenSettledChecker returns a GoCaptureOptions.IsChildrenSettled
+// predicate backed by tree.ChildrenSettled.
+func IsChildrenSettledChecker(tree *AccessibleTree) func(ObjectID) bool {
+	if tree == nil {
+		return nil
+	}
+	return func(id ObjectID) bool {
+		ref, err := tree.Reference(id)
+		if err != nil {
+			return false
+		}
+		return tree.ChildrenSettled(ref)
+	}
+}
+
+func admitChild(scheduled map[ObjectID]struct{}, childID ObjectID) bool {
+	if _, duplicate := scheduled[childID]; duplicate {
+		return false
+	}
+	scheduled[childID] = struct{}{}
+	return true
+}
+
+func (c *GoTreeCapturer) recordStage(opts GoCaptureOptions, stage string, id ObjectID, started time.Time) {
+	if opts.RecordStage != nil {
+		opts.RecordStage(stage, id, time.Since(started))
+	}
+}
+
+// Capture walks the tree rooted at opts.Root using bounded iterative DFS.
+// PrepareCache (when provided) runs before any node is visited and honors ctx
+// cancellation. When previous is non-nil and a reused parent child list names
+// a missing or defunct child, that parent is invalidated and retried once.
+func (c *GoTreeCapturer) Capture(ctx context.Context, opts GoCaptureOptions, previous map[ObjectID]GoCachedNode) (GoCaptureResult, error) {
+	if c == nil || c.Fetcher == nil {
+		return GoCaptureResult{}, errors.New("AT-SPI Go node fetcher is nil")
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if !opts.Root.Valid() {
+		return GoCaptureResult{}, fmt.Errorf("%w: root identity is invalid", ErrInvalidTree)
+	}
+	if opts.MaxNodes <= 0 {
+		opts.MaxNodes = maxTreeNodes
+	}
+	if err := ctx.Err(); err != nil {
+		return GoCaptureResult{}, err
+	}
+
+	if opts.PrepareCache != nil {
+		started := time.Now()
+		err := opts.PrepareCache(ctx, opts.Root)
+		c.recordStage(opts, "cache-preparation", opts.Root, started)
+		if err != nil {
+			return GoCaptureResult{}, err
+		}
+		if err := ctx.Err(); err != nil {
+			return GoCaptureResult{}, err
+		}
+	}
+
+	initialGens := map[string]uint64{
+		opts.Root.BusName: c.Fetcher.ProviderGeneration(opts.Root.BusName),
+	}
+
+	var staleParents map[ObjectID]struct{}
+	if len(previous) > 0 {
+		staleParents = make(map[ObjectID]struct{})
+	}
+	first, err := c.walk(ctx, opts, previous, staleParents, initialGens)
+	if err != nil {
+		return GoCaptureResult{}, err
+	}
+	if first.Partial || len(staleParents) == 0 {
+		return first, nil
+	}
+
+	// Validate the first pass before constructing the retry cache; match
+	// origin/testing by returning the first pass if validation fails.
+	if _, validateErr := validateTree(opts.Root, first.Nodes); validateErr != nil {
+		return first, nil
+	}
+
+	retryCache := make(map[ObjectID]GoCachedNode, len(first.Cached))
+	for id, entry := range first.Cached {
+		retryCache[id] = cloneGoCachedNode(entry)
+	}
+	retriedParents := make([]ObjectID, 0, len(staleParents))
+	for id := range staleParents {
+		retriedParents = append(retriedParents, id)
+		if entry, ok := retryCache[id]; ok {
+			// Hypertext offsets of the parent change with its children.
+			entry.ChildrenInvalid = true
+			entry.SnapshotInvalid = true
+			retryCache[id] = entry
+		}
+	}
+
+	// Single retry pass (staleParents == nil prevents any further retry).
+	second, err := c.walk(ctx, opts, retryCache, nil, initialGens)
+	if err != nil {
+		return GoCaptureResult{}, err
+	}
+	second.Retried = true
+	second.StaleParents = retriedParents
+	return second, nil
+}
+
+func (c *GoTreeCapturer) checkGeneration(busName string, nodeGen uint64, initialGens map[string]uint64) error {
+	if busName == "" {
+		return nil
+	}
+	current := c.Fetcher.ProviderGeneration(busName)
+	expected, seen := initialGens[busName]
+	if !seen {
+		if nodeGen != 0 && current == 0 {
+			initialGens[busName] = nodeGen
+			return nil
+		}
+		initialGens[busName] = current
+		expected = current
+	} else if current != expected {
+		return fmt.Errorf("%w: bus %q generation %d -> %d", ErrProviderGenerationChanged, busName, expected, current)
+	}
+	if nodeGen != 0 && expected != 0 && nodeGen != expected {
+		return fmt.Errorf("%w: bus %q node generation %d != %d", ErrProviderGenerationChanged, busName, nodeGen, expected)
+	}
+	return nil
+}
+
+func (c *GoTreeCapturer) walk(
+	ctx context.Context,
+	opts GoCaptureOptions,
+	previous map[ObjectID]GoCachedNode,
+	staleParents map[ObjectID]struct{},
+	initialGens map[string]uint64,
+) (GoCaptureResult, error) {
+	reviewOnly := !opts.Document && opts.ReviewBusName != ""
+	allowPartial := opts.Document && !opts.DocumentText
+	rootGen := initialGens[opts.Root.BusName]
+
+	type pendingItem struct {
+		id          ObjectID
+		parentIndex int
+	}
+
+	pending := []pendingItem{{id: opts.Root, parentIndex: -1}}
+	scheduled := map[ObjectID]struct{}{opts.Root: {}}
+	nodes := make([]TreeNode, 0, min(128, opts.MaxNodes))
+	reusedChildren := make([]bool, 0, min(128, opts.MaxNodes))
+	captured := make(map[ObjectID]GoCachedNode)
+	textBytes := 0
+
+	partialResult := func(ctxErr error) (GoCaptureResult, error) {
+		if !allowPartial || len(nodes) == 0 {
+			return GoCaptureResult{}, ctxErr
+		}
+		truncated, _ := partialTreeNodes(nodes)
+		live := make(map[ObjectID]GoCachedNode, len(truncated))
+		for _, node := range truncated {
+			id := node.Snapshot.ID()
+			if entry, ok := captured[id]; ok {
+				entry.Node.Children = append([]ObjectID(nil), node.Children...)
+				entry.Node.ChildrenUnavailable = node.ChildrenUnavailable
+				entry.ChildrenUnavailable = node.ChildrenUnavailable
+				live[id] = entry
+			}
+		}
+		return GoCaptureResult{
+			Root:       opts.Root,
+			Nodes:      truncated,
+			Cached:     live,
+			Generation: rootGen,
+			Partial:    true,
+		}, nil
+	}
+
+	dropEdgeFromParent := func(parentIndex int, childID ObjectID) {
+		children := nodes[parentIndex].Children
+		for i, id := range children {
+			if id == childID {
+				nodes[parentIndex].Children = append(children[:i:i], children[i+1:]...)
+				break
+			}
+		}
+		if entry, ok := captured[nodes[parentIndex].Snapshot.ID()]; ok {
+			entry.Node.Children = append([]ObjectID(nil), nodes[parentIndex].Children...)
+			captured[nodes[parentIndex].Snapshot.ID()] = entry
+		}
+		if staleParents != nil && reusedChildren[parentIndex] {
+			staleParents[nodes[parentIndex].Snapshot.ID()] = struct{}{}
+		}
+	}
+
+	for len(pending) > 0 {
+		if err := ctx.Err(); err != nil {
+			return partialResult(err)
+		}
+		if err := c.checkGeneration(opts.Root.BusName, 0, initialGens); err != nil {
+			return GoCaptureResult{}, err
+		}
+
+		last := len(pending) - 1
+		item := pending[last]
+		pending = pending[:last]
+
+		cached, hasPrev := previous[item.id]
+		settled := opts.IsChildrenSettled == nil || opts.IsChildrenSettled(item.id)
+		canReuseChildren := hasPrev &&
+			!cached.ChildrenInvalid &&
+			!cached.ChildrenUnavailable &&
+			!cached.ChildrenTrimmed &&
+			settled &&
+			(!opts.Document || cached.Node.Snapshot.Role != "internal frame") &&
+			(!reviewOnly || !cached.GeometryInvalid)
+		if canReuseChildren {
+			for _, childID := range cached.Node.Children {
+				if _, ok := previous[childID]; !ok {
+					canReuseChildren = false
+					break
+				}
+			}
+		}
+
+		refresh := !hasPrev ||
+			cached.SnapshotInvalid ||
+			cached.TextInvalid ||
+			cached.GeometryInvalid ||
+			!canReuseChildren
+
+		var data GoNodeData
+		if refresh {
+			started := time.Now()
+			var err error
+			data, err = c.Fetcher.FetchNode(ctx, item.id, opts)
+			c.recordStage(opts, "fetch-node", item.id, started)
+			if err != nil {
+				if ctx.Err() != nil {
+					return partialResult(ctx.Err())
+				}
+				if errors.Is(err, ErrProviderGenerationChanged) {
+					return GoCaptureResult{}, err
+				}
+				if opts.Document && item.parentIndex < 0 && IsDocumentObjectRetired(err, data.Snapshot) {
+					return GoCaptureResult{}, fmt.Errorf("%w: %w", ErrDocumentRetired, err)
+				}
+				if isMissingOrDeadNodeError(err) {
+					if (opts.Document || reviewOnly) && item.parentIndex >= 0 {
+						dropEdgeFromParent(item.parentIndex, item.id)
+						continue
+					}
+					if item.parentIndex < 0 {
+						return GoCaptureResult{}, fmt.Errorf("%w: %w", ErrDeadObject, err)
+					}
+					return GoCaptureResult{}, err
+				}
+				if reviewOnly && item.parentIndex >= 0 {
+					nodes[item.parentIndex].ChildrenUnavailable = true
+					if entry, ok := captured[nodes[item.parentIndex].Snapshot.ID()]; ok {
+						entry.ChildrenUnavailable = true
+						entry.Node.ChildrenUnavailable = true
+						captured[nodes[item.parentIndex].Snapshot.ID()] = entry
+					}
+					dropEdgeFromParent(item.parentIndex, item.id)
+					continue
+				}
+				return GoCaptureResult{}, err
+			}
+		} else {
+			data = cloneGoNodeData(cached.Node)
+		}
+
+		if err := c.checkGeneration(item.id.BusName, data.Generation, initialGens); err != nil {
+			return GoCaptureResult{}, err
+		}
+		if err := c.checkGeneration(opts.Root.BusName, 0, initialGens); err != nil {
+			return GoCaptureResult{}, err
+		}
+
+		nodeID := data.ID
+		if !nodeID.Valid() {
+			nodeID = item.id
+		}
+		if !nodeID.Valid() {
+			return GoCaptureResult{}, fmt.Errorf("%w: node identity is invalid", ErrInvalidTree)
+		}
+		if !data.Snapshot.ID().Valid() {
+			data.Snapshot.BusName = nodeID.BusName
+			data.Snapshot.Path = nodeID.Path
+		} else if data.Snapshot.ID() != nodeID {
+			return GoCaptureResult{}, fmt.Errorf("%w: snapshot identity %s%s != %s%s",
+				ErrInvalidTree, data.Snapshot.BusName, data.Snapshot.Path, nodeID.BusName, nodeID.Path)
+		}
+		data.ID = nodeID
+
+		if data.Snapshot.Defunct {
+			if (opts.Document || reviewOnly) && item.parentIndex >= 0 {
+				dropEdgeFromParent(item.parentIndex, item.id)
+				continue
+			}
+			if opts.Document && item.parentIndex < 0 {
+				return GoCaptureResult{}, fmt.Errorf("%w: bus %q path %q", ErrDocumentRetired, nodeID.BusName, nodeID.Path)
+			}
+			return GoCaptureResult{}, fmt.Errorf("%w: bus %q path %q", ErrDeadObject, nodeID.BusName, nodeID.Path)
+		}
+
+		text := VisibleText{Limited: true, Issue: TextTreeLimit}
+		if !opts.Document || opts.DocumentText {
+			size := 0
+			for _, r := range data.Text.Ranges {
+				size += len(r.Text)
+			}
+			if textBytes+size <= maxTreeTextBytes {
+				text = data.Text
+				text.Ranges = append([]TextRange(nil), data.Text.Ranges...)
+				textBytes += size
+			}
+		}
+		data.Text = text
+
+		captureChildren := !reviewOnly || !data.Geometry.VisibilityKnown ||
+			(data.Geometry.Visible && data.Geometry.Showing) ||
+			data.Snapshot.Role == "application" || data.Snapshot.Role == "desktop frame"
+
+		var rawChildren []ObjectID
+		if captureChildren {
+			rawChildren = data.Children
+		}
+		admitted := make([]ObjectID, 0, len(rawChildren))
+		childrenUnavailable := data.ChildrenUnavailable
+		parentIndex := len(nodes)
+		for _, childID := range rawChildren {
+			if err := ctx.Err(); err != nil {
+				nodes = append(nodes, TreeNode{
+					Snapshot:            data.Snapshot,
+					Children:            admitted,
+					Geometry:            data.Geometry,
+					Text:                text,
+					ChildrenUnavailable: childrenUnavailable || len(admitted) < len(rawChildren),
+				})
+				captured[nodeID] = GoCachedNode{
+					Node:                data,
+					ChildrenUnavailable: childrenUnavailable || len(admitted) < len(rawChildren),
+				}
+				return partialResult(err)
+			}
+			if !childID.Valid() {
+				return GoCaptureResult{}, fmt.Errorf("%w: child identity is invalid", ErrInvalidTree)
+			}
+			if opts.ReviewBusName != "" && childID.BusName != opts.ReviewBusName {
+				continue
+			}
+			if _, duplicate := scheduled[childID]; duplicate {
+				// First-edge-wins cycle guard matching admitNativeChild.
+				continue
+			}
+			if len(scheduled) >= opts.MaxNodes {
+				return GoCaptureResult{}, fmt.Errorf("%w: tree exceeds limit %d", ErrInvalidTree, opts.MaxNodes)
+			}
+			if !admitChild(scheduled, childID) {
+				continue
+			}
+			admitted = append(admitted, childID)
+		}
+
+		// Push in reverse order so the LIFO stack visits children in forward order.
+		for i := len(admitted) - 1; i >= 0; i-- {
+			pending = append(pending, pendingItem{id: admitted[i], parentIndex: parentIndex})
+		}
+
+		data.Children = append([]ObjectID(nil), admitted...)
+		data.ChildrenUnavailable = childrenUnavailable
+		nodes = append(nodes, TreeNode{
+			Snapshot:            data.Snapshot,
+			Children:            admitted,
+			Geometry:            data.Geometry,
+			Text:                text,
+			ChildrenUnavailable: childrenUnavailable,
+		})
+		reusedChildren = append(reusedChildren, !refresh && canReuseChildren && captureChildren)
+		captured[nodeID] = GoCachedNode{
+			Node:                data,
+			ChildrenUnavailable: childrenUnavailable,
+		}
+	}
+
+	if err := c.checkGeneration(opts.Root.BusName, 0, initialGens); err != nil {
+		return GoCaptureResult{}, err
+	}
+
+	return GoCaptureResult{
+		Root:       opts.Root,
+		Nodes:      nodes,
+		Cached:     captured,
+		Generation: rootGen,
+	}, nil
+}
+
+func isMissingOrDeadNodeError(err error) bool {
+	if errors.Is(err, ErrDeadObject) || errors.Is(err, ErrObjectNotFound) {
+		return true
+	}
+	kind := ClassifyDBusError(err)
+	return kind == DBusErrorObjectMissing
+}
+
+func cloneGoNodeData(node GoNodeData) GoNodeData {
+	node.Children = append([]ObjectID(nil), node.Children...)
+	node.Text.Ranges = append([]TextRange(nil), node.Text.Ranges...)
+	return node
+}
+
+func cloneGoCachedNode(entry GoCachedNode) GoCachedNode {
+	entry.Node = cloneGoNodeData(entry.Node)
+	return entry
+}
