@@ -680,6 +680,21 @@ func interfaceNameFromMethod(method string) string {
 	return method[:separator]
 }
 
+func unsupportedInterfaceForCall(call DBusCall) string {
+	interfaceName := interfaceNameFromMethod(call.Method)
+	if interfaceName == dbusPropertiesIface {
+		if len(call.Args) == 0 {
+			return ""
+		}
+		target, ok := call.Args[0].(string)
+		if !ok {
+			return ""
+		}
+		return strings.TrimSpace(target)
+	}
+	return interfaceName
+}
+
 // MarkProviderHung records a provider timeout for the standard cooldown.
 func (registry *ProviderRegistry) MarkProviderHung(busName string, at time.Time) {
 	if registry == nil || busName == "" {
@@ -803,7 +818,7 @@ func (registry *ProviderRegistry) BatchProvider(ctx context.Context, busName str
 		kind := ClassifyDBusError(results[index].Err)
 		switch kind {
 		case DBusErrorUnsupported:
-			if interfaceName := interfaceNameFromMethod(routed[index].Method); interfaceName != "" {
+			if interfaceName := unsupportedInterfaceForCall(routed[index]); interfaceName != "" {
 				registry.setInterfaceCapabilityIfGeneration(busName, generation, interfaceName, InterfaceCapabilityUnsupported)
 			}
 		case DBusErrorUnanswered:

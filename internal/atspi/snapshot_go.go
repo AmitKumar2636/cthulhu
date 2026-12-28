@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 	"unicode/utf8"
 
@@ -36,6 +37,7 @@ var ErrSnapshotGenerationMismatch = errors.New("AT-SPI snapshot provider generat
 // GoSnapshotOptions controls which optional AT-SPI2 queries FetchNode executes.
 type GoSnapshotOptions struct {
 	SkipChildren            bool
+	SkipApplicationMetadata bool
 	IncludeBounds           bool
 	IncludeDocumentMetadata bool
 	IncludeActions          bool
@@ -46,13 +48,28 @@ type GoSnapshotOptions struct {
 	ExpectedGeneration      uint64
 }
 
+// GoApplicationMetadata holds cached per-provider-generation metadata queried
+// from org.a11y.atspi.Accessible.GetApplication and org.a11y.atspi.Application.
+type GoApplicationMetadata struct {
+	Object             ObjectID
+	ApplicationName    string
+	ToolkitName        string
+	ApplicationVersion string
+}
+
+type cachedAppMetadata struct {
+	generation uint64
+	meta       GoApplicationMetadata
+}
+
 // GoNodeCaptureResult holds the pure-Go AT-SPI2 capture for a single node.
-// DocumentTextDigest is returned separately until Snapshot.DocumentTextDigest
-// is wired directly in the model layer.
+// DocumentTextDigest and ApplicationVersion are returned separately until
+// wired directly in the model layer.
 type GoNodeCaptureResult struct {
 	ID                  ObjectID
 	Generation          uint64
 	Snapshot            Snapshot
+	ApplicationVersion  string
 	Children            []ObjectID
 	ChildrenUnavailable bool
 	DocumentTextDigest  [32]byte
@@ -69,6 +86,9 @@ type GoSnapshotFetcher struct {
 	CallTimeout    time.Duration
 	MaxFieldLength int
 	LookupCache    func(ObjectID) (CachedCacheItem, bool)
+
+	appMu    sync.Mutex
+	appCache map[string]cachedAppMetadata
 }
 
 // NewGoSnapshotFetcher returns a GoSnapshotFetcher configured with package
@@ -403,11 +423,19 @@ func (fetcher *GoSnapshotFetcher) FetchNode(ctx context.Context, id ObjectID, op
 	// Apply semantic attributes (heading level, live region/atomic, tags, etc.).
 	fetcher.applyAttributes(&result.Snapshot, attributes)
 
-	// Defunct objects skip all optional interface queries.
+	// Defunct objects skip all optional interface queries and never emit
+	// application-metadata D-Bus calls, but may still reuse cached metadata.
 	if result.Snapshot.Defunct {
 		result.ChildrenUnavailable = true
+		fetcher.applyCachedApplicationMetadata(id.BusName, &result)
 		redactPasswordSnapshot(&result)
 		return result, nil
+	}
+
+	if !opts.SkipApplicationMetadata {
+		if err := fetcher.populateApplicationMetadata(ctx, id, &result); err != nil {
+			return result, err
+		}
 	}
 
 	// Optional interfaces batch.
@@ -699,6 +727,156 @@ func (fetcher *GoSnapshotFetcher) FetchNode(ctx context.Context, id ObjectID, op
 		redactPasswordSnapshot(&result)
 	}
 	return result, nil
+}
+
+func (fetcher *GoSnapshotFetcher) applyAppMetadata(result *GoNodeCaptureResult, meta GoApplicationMetadata) {
+	if meta.ApplicationName != "" {
+		result.Snapshot.ApplicationName = fetcher.sanitizeField(meta.ApplicationName)
+	}
+	if meta.ToolkitName != "" {
+		result.Snapshot.ToolkitName = fetcher.sanitizeField(meta.ToolkitName)
+	}
+	if meta.ApplicationVersion != "" {
+		result.ApplicationVersion = fetcher.sanitizeField(meta.ApplicationVersion)
+	}
+}
+
+func (fetcher *GoSnapshotFetcher) applyCachedApplicationMetadata(busName string, result *GoNodeCaptureResult) bool {
+	if fetcher == nil || result.Generation == 0 {
+		return false
+	}
+	fetcher.appMu.Lock()
+	entry, ok := fetcher.appCache[busName]
+	fetcher.appMu.Unlock()
+	if !ok || entry.generation != result.Generation {
+		return false
+	}
+	fetcher.applyAppMetadata(result, entry.meta)
+	return true
+}
+
+// populateApplicationMetadata populates Snapshot.ApplicationName,
+// Snapshot.ToolkitName, and GoNodeCaptureResult.ApplicationVersion once per
+// provider generation, falling back to ATSPIRootPath when GetApplication is
+// unavailable or returns a cross-bus/invalid reference.
+func (fetcher *GoSnapshotFetcher) populateApplicationMetadata(ctx context.Context, id ObjectID, result *GoNodeCaptureResult) error {
+	if fetcher.applyCachedApplicationMetadata(id.BusName, result) {
+		return nil
+	}
+
+	appObj := ObjectID{BusName: id.BusName, Path: ATSPIRootPath}
+	transientFailure := false
+
+	if id.Path != ATSPIRootPath {
+		getAppCalls := []DBusCall{{
+			BusName: id.BusName,
+			Path:    dbus.ObjectPath(id.Path),
+			Method:  ATSPIAccessibleGetApplication,
+		}}
+		appRefResults, err := fetcher.batch(ctx, id.BusName, getAppCalls, result, result.Generation)
+		if err != nil {
+			if errors.Is(err, ErrSnapshotGenerationMismatch) || ctx.Err() != nil {
+				return err
+			}
+			if errors.Is(err, ErrProviderHung) || errors.Is(err, ErrDBusUnanswered) {
+				return nil
+			}
+			transientFailure = true
+		} else if len(appRefResults) == 1 && appRefResults[0].Err == nil && len(appRefResults[0].Values) == 1 {
+			if ref, decErr := DecodeObjectReference(unwrapVariant(appRefResults[0].Values[0])); decErr == nil && ref.Valid() && ref.BusName == id.BusName {
+				appObj = ref.ObjectID()
+			}
+		} else if len(appRefResults) == 1 && appRefResults[0].Err != nil {
+			kind := ClassifyDBusError(appRefResults[0].Err)
+			if kind == DBusErrorServiceGone || kind == DBusErrorUnanswered {
+				transientFailure = true
+			}
+		}
+	}
+
+	type appPropKind uint8
+	const (
+		appPropName appPropKind = iota
+		appPropToolkitName
+		appPropVersion
+	)
+	type appPropReq struct {
+		kind appPropKind
+		call DBusCall
+	}
+	appPath := dbus.ObjectPath(appObj.Path)
+	var reqs []appPropReq
+	addReq := func(kind appPropKind, iface, prop string) {
+		reqs = append(reqs, appPropReq{
+			kind: kind,
+			call: DBusCall{
+				BusName: id.BusName,
+				Path:    appPath,
+				Method:  dbusPropertiesGetMethod,
+				Args:    []any{iface, prop},
+			},
+		})
+	}
+
+	meta := GoApplicationMetadata{Object: appObj}
+	if id.Path == appObj.Path && result.Snapshot.Name != "" {
+		meta.ApplicationName = result.Snapshot.Name
+	} else {
+		addReq(appPropName, ATSPIAccessibleIface, "Name")
+	}
+	addReq(appPropToolkitName, ATSPIApplicationIface, "ToolkitName")
+	addReq(appPropVersion, ATSPIApplicationIface, "Version")
+
+	calls := make([]DBusCall, len(reqs))
+	for i, req := range reqs {
+		calls[i] = req.call
+	}
+
+	propResults, err := fetcher.batch(ctx, id.BusName, calls, result, result.Generation)
+	if err != nil {
+		if errors.Is(err, ErrSnapshotGenerationMismatch) || ctx.Err() != nil {
+			return err
+		}
+		return nil
+	}
+
+	for i, req := range reqs {
+		res := propResults[i]
+		if res.Err != nil {
+			kind := ClassifyDBusError(res.Err)
+			if kind == DBusErrorServiceGone || kind == DBusErrorUnanswered {
+				transientFailure = true
+			}
+			continue
+		}
+		val, ok := decodeStringProperty(res.Values)
+		if !ok {
+			continue
+		}
+		switch req.kind {
+		case appPropName:
+			meta.ApplicationName = val
+		case appPropToolkitName:
+			meta.ToolkitName = val
+		case appPropVersion:
+			meta.ApplicationVersion = val
+		}
+	}
+
+	if !transientFailure && result.Generation != 0 {
+		fetcher.appMu.Lock()
+		if fetcher.appCache == nil {
+			fetcher.appCache = make(map[string]cachedAppMetadata)
+		}
+		fetcher.appCache[id.BusName] = cachedAppMetadata{
+			generation: result.Generation,
+			meta:       meta,
+		}
+		fetcher.appMu.Unlock()
+	}
+
+	fetcher.applyAppMetadata(result, meta)
+	return nil
 }
 
 // anchorHasClickLabel implements Chromium's rule: only an anchor whose direct

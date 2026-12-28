@@ -117,7 +117,9 @@ func TestGoSnapshotCacheHitSkipsRedundantCalls(t *testing.T) {
 		}, true
 	}
 
-	res, err := fetcher.FetchNode(context.Background(), id, GoSnapshotOptions{})
+	res, err := fetcher.FetchNode(context.Background(), id, GoSnapshotOptions{
+		SkipApplicationMetadata: true,
+	})
 	if err != nil {
 		t.Fatalf("FetchNode failed: %v", err)
 	}
@@ -662,7 +664,9 @@ func TestGoSnapshotDefunctAndMissingObject(t *testing.T) {
 			},
 		}
 		fetcher, _ := newSnapshotTestFetcher(t, caller)
-		res, err := fetcher.FetchNode(context.Background(), id, GoSnapshotOptions{})
+		res, err := fetcher.FetchNode(context.Background(), id, GoSnapshotOptions{
+			SkipApplicationMetadata: true,
+		})
 		if !errors.Is(err, ErrDBusObjectMissing) {
 			t.Fatalf("expected ErrDBusObjectMissing, got %v", err)
 		}
@@ -780,5 +784,190 @@ func TestGoSnapshotGenerationMismatchDetection(t *testing.T) {
 	_, err = fetcher.FetchNode(context.Background(), id, GoSnapshotOptions{ExpectedGeneration: 1})
 	if !errors.Is(err, ErrSnapshotGenerationMismatch) {
 		t.Fatalf("expected ErrSnapshotGenerationMismatch for stale ExpectedGeneration, got %v", err)
+	}
+}
+
+func TestGoSnapshotApplicationMetadataCached(t *testing.T) {
+	bus := ":1.85"
+	node1 := NewObjectID(bus, "/org/a11y/atspi/accessible/n1")
+	node2 := NewObjectID(bus, "/org/a11y/atspi/accessible/n2")
+	node3 := NewObjectID(bus, "/org/a11y/atspi/accessible/n3")
+	appObj := NewObjectID(bus, "/org/a11y/atspi/accessible/app")
+
+	var (
+		mu         sync.Mutex
+		appName    = "  Example\tBrowser  "
+		toolkit    = "Chromium"
+		appVersion = "124.0.1"
+		getAppErr  error
+	)
+
+	caller := &snapshotFakeCaller{
+		handle: func(ctx context.Context, call DBusCall) ([]any, error) {
+			mu.Lock()
+			curName, curToolkit, curVersion, curGetAppErr := appName, toolkit, appVersion, getAppErr
+			mu.Unlock()
+
+			switch call.Method {
+			case ATSPIAccessibleGetApplication:
+				if curGetAppErr != nil {
+					return nil, curGetAppErr
+				}
+				return []any{[]any{appObj.BusName, dbus.ObjectPath(appObj.Path)}}, nil
+			case dbusPropertiesGetMethod:
+				iface, _ := call.Args[0].(string)
+				prop, _ := call.Args[1].(string)
+				if string(call.Path) == appObj.Path || string(call.Path) == ATSPIRootPath {
+					if iface == ATSPIAccessibleIface && prop == "Name" {
+						return []any{dbus.MakeVariant(curName)}, nil
+					}
+					if iface == ATSPIApplicationIface && prop == "ToolkitName" {
+						return []any{dbus.MakeVariant(curToolkit)}, nil
+					}
+					if iface == ATSPIApplicationIface && prop == "Version" {
+						return []any{dbus.MakeVariant(curVersion)}, nil
+					}
+				}
+				if iface == ATSPIAccessibleIface {
+					switch prop {
+					case "Name":
+						return []any{dbus.MakeVariant("Node")}, nil
+					case "Description":
+						return []any{dbus.MakeVariant("")}, nil
+					case "ChildCount":
+						return []any{dbus.MakeVariant(int32(0))}, nil
+					case "Parent":
+						return []any{dbus.MakeVariant([]any{bus, dbus.ObjectPath(ATSPIRootPath)})}, nil
+					}
+				}
+			case ATSPIAccessibleGetRole:
+				return []any{ATSPIRolePanel}, nil
+			case ATSPIAccessibleGetRoleName:
+				return []any{"panel"}, nil
+			case ATSPIAccessibleGetState:
+				return []any{[]uint32{ATSPIStateVisible, ATSPIStateSensitive}}, nil
+			case ATSPIAccessibleGetAttributes:
+				return []any{map[string]string{}}, nil
+			case ATSPIAccessibleGetInterfaces:
+				return []any{[]string{ATSPIAccessibleIface}}, nil
+			case ATSPIAccessibleGetChildren:
+				return []any{[]any{}}, nil
+			}
+			return nil, dbus.Error{Name: "org.freedesktop.DBus.Error.UnknownMethod"}
+		},
+	}
+
+	fetcher, reg := newSnapshotTestFetcher(t, caller)
+	reg.ApplyNameOwnerChanged(bus, "", ":1.85")
+
+	// First fetch populates and caches application metadata for generation 1.
+	res1, err := fetcher.FetchNode(context.Background(), node1, GoSnapshotOptions{})
+	if err != nil {
+		t.Fatalf("node1 FetchNode failed: %v", err)
+	}
+	if res1.Snapshot.ApplicationName != "Example Browser" {
+		t.Fatalf("node1 ApplicationName = %q, want %q", res1.Snapshot.ApplicationName, "Example Browser")
+	}
+	if res1.Snapshot.ToolkitName != "Chromium" {
+		t.Fatalf("node1 ToolkitName = %q, want %q", res1.Snapshot.ToolkitName, "Chromium")
+	}
+	if res1.ApplicationVersion != "124.0.1" {
+		t.Fatalf("node1 ApplicationVersion = %q, want %q", res1.ApplicationVersion, "124.0.1")
+	}
+	if got := caller.countMethod(ATSPIAccessibleGetApplication, ""); got != 1 {
+		t.Fatalf("after node1 GetApplication calls = %d, want 1", got)
+	}
+	if got := caller.countMethod(dbusPropertiesGetMethod, "ToolkitName"); got != 1 {
+		t.Fatalf("after node1 ToolkitName calls = %d, want 1", got)
+	}
+
+	// Second fetch on another node reuses cached metadata with zero extra calls.
+	res2, err := fetcher.FetchNode(context.Background(), node2, GoSnapshotOptions{})
+	if err != nil {
+		t.Fatalf("node2 FetchNode failed: %v", err)
+	}
+	if res2.Snapshot.ApplicationName != "Example Browser" || res2.Snapshot.ToolkitName != "Chromium" || res2.ApplicationVersion != "124.0.1" {
+		t.Fatalf("node2 metadata mismatch: name=%q toolkit=%q ver=%q",
+			res2.Snapshot.ApplicationName, res2.Snapshot.ToolkitName, res2.ApplicationVersion)
+	}
+	if got := caller.countMethod(ATSPIAccessibleGetApplication, ""); got != 1 {
+		t.Fatalf("after node2 GetApplication calls = %d, want 1 (cached)", got)
+	}
+	if got := caller.countMethod(dbusPropertiesGetMethod, "ToolkitName"); got != 1 {
+		t.Fatalf("after node2 ToolkitName calls = %d, want 1 (cached)", got)
+	}
+	if got := caller.countMethod(dbusPropertiesGetMethod, "Version"); got != 1 {
+		t.Fatalf("after node2 Version calls = %d, want 1 (cached)", got)
+	}
+
+	// Bumping the provider generation invalidates the cache and refreshes metadata.
+	mu.Lock()
+	appName = strings.Repeat("a", 19) + "é" + "tail"
+	toolkit = strings.Repeat("k", 19) + "é" + "tail"
+	appVersion = "125.0.0"
+	getAppErr = dbus.Error{Name: "org.freedesktop.DBus.Error.UnknownMethod"}
+	mu.Unlock()
+	reg.ApplyNameOwnerChanged(bus, ":1.85", ":1.99")
+
+	fetcher.MaxFieldLength = 20 // Splits 2-byte 'é' if truncation is not UTF-8-aware.
+	res3, err := fetcher.FetchNode(context.Background(), node3, GoSnapshotOptions{})
+	if err != nil {
+		t.Fatalf("node3 FetchNode failed: %v", err)
+	}
+	if res3.Generation != 2 {
+		t.Fatalf("node3 generation = %d, want 2", res3.Generation)
+	}
+	if got := caller.countMethod(ATSPIAccessibleGetApplication, ""); got != 2 {
+		t.Fatalf("after gen bump GetApplication calls = %d, want 2", got)
+	}
+	if got := caller.countMethod(dbusPropertiesGetMethod, "ToolkitName"); got != 2 {
+		t.Fatalf("after gen bump ToolkitName calls = %d, want 2", got)
+	}
+	if len(res3.Snapshot.ApplicationName) > 20 || !utf8.ValidString(res3.Snapshot.ApplicationName) || res3.Snapshot.ApplicationName != strings.Repeat("a", 19) {
+		t.Fatalf("unexpected truncated ApplicationName: %q", res3.Snapshot.ApplicationName)
+	}
+	if len(res3.Snapshot.ToolkitName) > 20 || !utf8.ValidString(res3.Snapshot.ToolkitName) || res3.Snapshot.ToolkitName != strings.Repeat("k", 19) {
+		t.Fatalf("unexpected truncated ToolkitName: %q", res3.Snapshot.ToolkitName)
+	}
+	if res3.ApplicationVersion != "125.0.0" {
+		t.Fatalf("node3 ApplicationVersion = %q, want %q", res3.ApplicationVersion, "125.0.0")
+	}
+
+	// Unsupported provider metadata is negatively cached per generation.
+	unsupportedBus := ":1.86"
+	unsupported1 := NewObjectID(unsupportedBus, "/org/a11y/atspi/accessible/u1")
+	unsupported2 := NewObjectID(unsupportedBus, "/org/a11y/atspi/accessible/u2")
+	unsupportedCaller := &snapshotFakeCaller{
+		handle: func(ctx context.Context, call DBusCall) ([]any, error) {
+			switch call.Method {
+			case ATSPIAccessibleGetRole:
+				return []any{ATSPIRolePanel}, nil
+			case ATSPIAccessibleGetRoleName:
+				return []any{"panel"}, nil
+			case ATSPIAccessibleGetState:
+				return []any{[]uint32{ATSPIStateVisible, ATSPIStateSensitive}}, nil
+			case ATSPIAccessibleGetAttributes:
+				return []any{map[string]string{}}, nil
+			case ATSPIAccessibleGetInterfaces:
+				return []any{[]string{ATSPIAccessibleIface}}, nil
+			case ATSPIAccessibleGetChildren:
+				return []any{[]any{}}, nil
+			default:
+				return nil, dbus.Error{Name: "org.freedesktop.DBus.Error.UnknownMethod"}
+			}
+		},
+	}
+	uFetcher, _ := newSnapshotTestFetcher(t, unsupportedCaller)
+	if _, err := uFetcher.FetchNode(context.Background(), unsupported1, GoSnapshotOptions{}); err != nil {
+		t.Fatalf("unsupported1 FetchNode failed: %v", err)
+	}
+	if _, err := uFetcher.FetchNode(context.Background(), unsupported2, GoSnapshotOptions{}); err != nil {
+		t.Fatalf("unsupported2 FetchNode failed: %v", err)
+	}
+	if got := unsupportedCaller.countMethod(ATSPIAccessibleGetApplication, ""); got != 1 {
+		t.Fatalf("negative-cached GetApplication calls = %d, want 1", got)
+	}
+	if got := unsupportedCaller.countMethod(dbusPropertiesGetMethod, "ToolkitName"); got != 1 {
+		t.Fatalf("negative-cached ToolkitName calls = %d, want 1", got)
 	}
 }

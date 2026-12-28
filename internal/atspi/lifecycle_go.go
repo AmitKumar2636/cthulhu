@@ -97,6 +97,14 @@ type goAdapterRun struct {
 	snapshotFetcher *GoSnapshotFetcher
 	nodeFetcher     *GoSnapshotNodeFetcher
 	capturer        *GoTreeCapturer
+	textClient      *GoTextClient
+	documentOps     *GoDocumentOps
+	actions         *GoActionClient
+	selections      *GoSelectionClient
+	values          *GoValueClient
+	tables          *GoTableClient
+	geometry        *GoGeometryClient
+	windowSwitcher  *GoWindowSwitcher
 	docSlots        *GoDocumentSlots
 	selectedTabs    *GoSelectedBrowserTabs
 	refs            *GoReferenceTable
@@ -181,6 +189,78 @@ func (a *GoAdapter) Dispatcher() *GoEventDispatcher {
 		return nil
 	}
 	return a.dispatcher
+}
+
+// Text returns the live registry-backed GoTextClient, or nil when stopped.
+func (a *GoAdapter) Text() *GoTextClient {
+	run := a.currentRun()
+	if run == nil {
+		return nil
+	}
+	return run.textClient
+}
+
+// DocumentOps returns the live registry/transport-backed GoDocumentOps, or nil when stopped.
+func (a *GoAdapter) DocumentOps() *GoDocumentOps {
+	run := a.currentRun()
+	if run == nil {
+		return nil
+	}
+	return run.documentOps
+}
+
+// Actions returns the live transport-backed GoActionClient, or nil when stopped.
+func (a *GoAdapter) Actions() *GoActionClient {
+	run := a.currentRun()
+	if run == nil {
+		return nil
+	}
+	return run.actions
+}
+
+// Selections returns the live transport-backed GoSelectionClient, or nil when stopped.
+func (a *GoAdapter) Selections() *GoSelectionClient {
+	run := a.currentRun()
+	if run == nil {
+		return nil
+	}
+	return run.selections
+}
+
+// Values returns the live transport-backed GoValueClient, or nil when stopped.
+func (a *GoAdapter) Values() *GoValueClient {
+	run := a.currentRun()
+	if run == nil {
+		return nil
+	}
+	return run.values
+}
+
+// Tables returns the live transport-backed GoTableClient, or nil when stopped.
+func (a *GoAdapter) Tables() *GoTableClient {
+	run := a.currentRun()
+	if run == nil {
+		return nil
+	}
+	return run.tables
+}
+
+// Geometry returns the live transport-backed GoGeometryClient, or nil when stopped.
+func (a *GoAdapter) Geometry() *GoGeometryClient {
+	run := a.currentRun()
+	if run == nil {
+		return nil
+	}
+	return run.geometry
+}
+
+// WindowSwitcher returns the live transport-backed GoWindowSwitcher, or nil when stopped.
+func (a *GoAdapter) WindowSwitcher() *GoWindowSwitcher {
+	run := a.currentRun()
+	if run == nil {
+		return nil
+	}
+	return run.windowSwitcher
 }
 
 func (a *GoAdapter) activeTrees() []*AccessibleTree {
@@ -457,6 +537,24 @@ func (a *GoAdapter) Start(ctx context.Context) error {
 	nodeFetcher := NewGoSnapshotNodeFetcher(snapshotFetcher)
 	capturer := NewGoTreeCapturer(nodeFetcher)
 
+	timeout := a.captureTimeout()
+	textClient := NewGoTextClient(registry)
+	textClient.CallTimeout = timeout
+	documentOps := NewGoDocumentOps(transport.Shared, registry)
+	documentOps.CallTimeout = timeout
+	actions := NewGoActionClient(transport.Shared)
+	actions.CallTimeout = timeout
+	selections := NewGoSelectionClient(transport.Shared)
+	selections.CallTimeout = timeout
+	values := NewGoValueClient(transport.Shared)
+	values.CallTimeout = timeout
+	tables := NewGoTableClient(transport.Shared)
+	tables.CallTimeout = timeout
+	geometry := NewGoGeometryClient(transport.Shared)
+	geometry.CallTimeout = timeout
+	windowSwitcher := NewGoWindowSwitcher(transport.Shared)
+	windowSwitcher.CallTimeout = timeout
+
 	docSlots := NewGoDocumentSlots(maxStashedDocuments, func(slot GoDocumentSlot) {
 		if slot.Refs != nil {
 			slot.Refs.Clear()
@@ -472,6 +570,14 @@ func (a *GoAdapter) Start(ctx context.Context) error {
 		snapshotFetcher: snapshotFetcher,
 		nodeFetcher:     nodeFetcher,
 		capturer:        capturer,
+		textClient:      textClient,
+		documentOps:     documentOps,
+		actions:         actions,
+		selections:      selections,
+		values:          values,
+		tables:          tables,
+		geometry:        geometry,
+		windowSwitcher:  windowSwitcher,
 		docSlots:        docSlots,
 		selectedTabs:    NewGoSelectedBrowserTabs(),
 		refs:            NewGoReferenceTable(),

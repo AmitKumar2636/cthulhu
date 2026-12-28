@@ -733,6 +733,46 @@ func TestProviderBatchCallsCapabilitiesAndCooldown(t *testing.T) {
 		}
 	})
 
+	t.Run("properties unsupported marks target interface without poisoning Properties", func(t *testing.T) {
+		shared := &providerFakeCaller{
+			handle: func(ctx context.Context, call DBusCall) ([]any, error) {
+				if call.Method == ATSPIApplicationBusAddress {
+					return []any{""}, nil
+				}
+				if strings.HasPrefix(call.Method, dbusPropertiesIface+".") {
+					return nil, dbus.Error{Name: "org.freedesktop.DBus.Error.UnknownInterface", Body: []any{"missing"}}
+				}
+				return []any{"ok"}, nil
+			},
+		}
+		registry := newTestProviderRegistry(shared)
+		t.Cleanup(func() { _ = registry.Close() })
+		calls := []DBusCall{
+			{Path: dbus.ObjectPath(ATSPIRootPath), Method: dbusPropertiesGetMethod, Args: []any{ATSPIValueIface, "CurrentValue"}},
+			{Path: dbus.ObjectPath(ATSPIRootPath), Method: dbusPropertiesIface + ".GetAll", Args: []any{ATSPITableIface}},
+			{Path: dbus.ObjectPath(ATSPIRootPath), Method: dbusPropertiesIface + ".Set", Args: []any{ATSPIApplicationIface, "Name", dbus.MakeVariant("x")}},
+			{Path: dbus.ObjectPath(ATSPIRootPath), Method: dbusPropertiesGetMethod},
+			{Path: dbus.ObjectPath(ATSPIRootPath), Method: dbusPropertiesGetMethod, Args: []any{int32(1)}},
+		}
+		results, generation, err := registry.BatchProvider(ctx, ":1.42", calls, 5, time.Second)
+		if err != nil || generation != 1 || len(results) != len(calls) {
+			t.Fatalf("BatchProvider = %#v gen %d err %v", results, generation, err)
+		}
+		for i, res := range results {
+			if !errors.Is(res.Err, ErrDBusUnsupported) {
+				t.Fatalf("result %d = %#v, want ErrDBusUnsupported", i, res)
+			}
+		}
+		if got := registry.InterfaceCapability(":1.42", dbusPropertiesIface); got != InterfaceCapabilityUnknown {
+			t.Fatalf("org.freedesktop.DBus.Properties capability = %v, want unknown", got)
+		}
+		for _, iface := range []string{ATSPIValueIface, ATSPITableIface, ATSPIApplicationIface} {
+			if got := registry.InterfaceCapability(":1.42", iface); got != InterfaceCapabilityUnsupported {
+				t.Fatalf("%s capability = %v, want unsupported", iface, got)
+			}
+		}
+	})
+
 	t.Run("bounded batch concurrency", func(t *testing.T) {
 		shared := &providerFakeCaller{
 			handle: func(ctx context.Context, call DBusCall) ([]any, error) {
