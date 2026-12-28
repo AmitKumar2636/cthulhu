@@ -6,7 +6,6 @@ package atspi
 
 import (
 	"context"
-	"errors"
 	"fmt"
 )
 
@@ -42,23 +41,24 @@ type BackendSelection struct {
 	Kind BackendKind
 }
 
-// DefaultBackendSelection preserves the legacy backend default in M1.
+// DefaultBackendSelection returns the build's default AT-SPI backend.
+// Without -tags atspi_purego this selects BackendKindLegacy; with
+// -tags atspi_purego it selects BackendKindGo.
 func DefaultBackendSelection() BackendSelection {
-	return BackendSelection{Kind: BackendKindLegacy}
+	return BackendSelection{Kind: defaultBackendKind()}
 }
 
-// NewBackend constructs the selected backend. The default selection remains
-// the legacy adapter; the pure-Go selection reports unavailable until the
-// capture and event layers land in M2/M3.
+// NewBackend constructs the selected backend.
 func NewBackend(selection BackendSelection) (Backend, error) {
 	switch selection.Kind {
 	case "", BackendKindLegacy:
 		return New(), nil
 	case BackendKindGo:
-		return nil, errors.New("pure-Go AT-SPI backend capture and event layers are not available yet")
+		return NewGoAdapter(GoAdapterConfig{}), nil
 	default:
 		return nil, fmt.Errorf("unknown AT-SPI backend kind %q", selection.Kind)
 	}
 }
 
 var _ Backend = (*Adapter)(nil)
+var _ Backend = (*GoAdapter)(nil)
