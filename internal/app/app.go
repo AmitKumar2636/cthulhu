@@ -179,11 +179,15 @@ func Run(ctx context.Context, options Options) error {
 			"cthulhu_modifier_keys", settings.CthulhuModifierKeys)
 	}
 	if options.newAdapter == nil {
-		options.newAdapter = func() Adapter {
-			adapter := atspi.New()
-			adapter.SetCaptureLogger(logger)
-			return adapter
+		backend, err := atspi.NewBackend(atspi.DefaultBackendSelection())
+		if err != nil {
+			return err
 		}
+		adapter := Adapter(backend)
+		if configurer, ok := backend.(interface{ SetCaptureLogger(*slog.Logger) }); ok {
+			configurer.SetCaptureLogger(logger)
+		}
+		options.newAdapter = func() Adapter { return adapter }
 	}
 
 	if options.newCommands == nil {

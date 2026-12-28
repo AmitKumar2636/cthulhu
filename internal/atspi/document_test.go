@@ -15,6 +15,8 @@
 // You should have received a copy of the GNU General Public License along with
 // this program. If not, see <https://www.gnu.org/licenses/gpl-3.0.html>.
 
+//go:build !atspi_purego
+
 package atspi
 
 import (
@@ -25,23 +27,6 @@ import (
 	"testing"
 	"unicode/utf8"
 )
-
-func documentTestNodes() []TreeNode {
-	node := func(path, role string, children ...ObjectID) TreeNode {
-		n := testNode(path, path, children...)
-		n.Snapshot.Role = role
-		return n
-	}
-	return []TreeNode{
-		node("/root", "frame", testID("/chrome"), testID("/doc"), testID("/other")),
-		node("/chrome", "entry"),
-		node("/doc", "document web", testID("/heading"), testID("/inner")),
-		node("/heading", "heading"),
-		node("/inner", "document frame", testID("/link")),
-		node("/link", "link"),
-		node("/other", "document web"),
-	}
-}
 
 func TestDocumentTargetFocusPolicyForHeadings(t *testing.T) {
 	nodes := []TreeNode{

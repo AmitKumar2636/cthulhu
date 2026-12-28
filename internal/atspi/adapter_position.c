@@ -2,6 +2,8 @@
 // Authors: Storm Dragon, Angus Kola
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+//go:build !atspi_purego
+
 #include "adapter_native.h"
 
 gboolean cthulhu_has_set_position(const gchar *role) {

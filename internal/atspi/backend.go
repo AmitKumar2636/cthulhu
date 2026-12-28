@@ -52,7 +52,7 @@ func DefaultBackendSelection() BackendSelection {
 func NewBackend(selection BackendSelection) (Backend, error) {
 	switch selection.Kind {
 	case "", BackendKindLegacy:
-		return New(), nil
+		return newLegacyBackend()
 	case BackendKindGo:
 		return NewGoAdapter(GoAdapterConfig{}), nil
 	default:
@@ -60,5 +60,4 @@ func NewBackend(selection BackendSelection) (Backend, error) {
 	}
 }
 
-var _ Backend = (*Adapter)(nil)
 var _ Backend = (*GoAdapter)(nil)

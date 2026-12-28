@@ -2,6 +2,8 @@
 // Authors: Storm Dragon, Angus Kola
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+//go:build !atspi_purego
+
 package atspi
 
 /*
@@ -18,10 +20,6 @@ import (
 
 	"git.stormux.org/storm/cthulhu/internal/webscripts"
 )
-
-func shouldSpeakEvent(eventType string, detail1 int) bool {
-	return eventType != FocusedStateEvent || detail1 == 1
-}
 
 // Every completion that can acquire document focus needs a retained native
 // source for the subsequent context lookup, even without load-complete.

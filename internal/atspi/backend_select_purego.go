@@ -6,6 +6,12 @@
 
 package atspi
 
+import "errors"
+
 func defaultBackendKind() BackendKind {
 	return BackendKindGo
+}
+
+func newLegacyBackend() (Backend, error) {
+	return nil, errors.New("libatspi legacy backend is disabled in this build (-tags atspi_purego)")
 }

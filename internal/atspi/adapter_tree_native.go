@@ -2,6 +2,8 @@
 // Authors: Storm Dragon, Angus Kola
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+//go:build !atspi_purego
+
 package atspi
 
 /*
@@ -69,14 +71,6 @@ func geometryFromNativeWithBounds(ctx context.Context, source *C.AtspiAccessible
 		}
 	}
 	return geometry, ctx.Err()
-}
-
-func admitNativeChild(scheduled map[ObjectID]struct{}, childID ObjectID) bool {
-	if _, duplicate := scheduled[childID]; duplicate {
-		return false
-	}
-	scheduled[childID] = struct{}{}
-	return true
 }
 
 type nativeTreeCache struct {
@@ -686,29 +680,4 @@ func (adapter *Adapter) invalidateCapturedTree(tree *AccessibleTree, eventType s
 		}
 	}
 	adapter.treeInvalidations.Add(uint64(removed))
-}
-
-func semanticSnapshotChanged(eventType string) bool {
-	if eventType == AccessibleNameEvent || eventType == ValueChangedEvent || eventType == AccessibleValueEvent {
-		return true
-	}
-	switch eventType {
-	case "object:state-changed:checked",
-		"object:state-changed:expanded",
-		"object:state-changed:indeterminate",
-		"object:state-changed:invalid-entry",
-		"object:state-changed:pressed",
-		"object:state-changed:read-only",
-		"object:state-changed:required",
-		"object:state-changed:selected",
-		"object:state-changed:sensitive",
-		"object:state-changed:visited":
-		return true
-	default:
-		return false
-	}
-}
-
-func isDocumentLifecycleEvent(eventType string) bool {
-	return eventType == DocumentReloadEvent || eventType == DocumentLoadCompleteEvent || eventType == DocumentLoadStoppedEvent
 }

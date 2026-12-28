@@ -9,3 +9,9 @@ package atspi
 func defaultBackendKind() BackendKind {
 	return BackendKindLegacy
 }
+
+func newLegacyBackend() (Backend, error) {
+	return New(), nil
+}
+
+var _ Backend = (*Adapter)(nil)

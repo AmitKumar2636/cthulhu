@@ -5,7 +5,11 @@
 
 package atspi
 
-import "time"
+import (
+	"time"
+
+	"git.stormux.org/storm/cthulhu/internal/platform/xorg"
+)
 
 const eventQueueCapacity = 64
 
@@ -130,3 +134,9 @@ type CharacterAttributes struct {
 }
 
 type TransferItem struct{ Text, Path string }
+
+// ForegroundTitle binds copied title metadata to the foreground ownership epoch.
+type ForegroundTitle struct {
+	Title xorg.WindowTitle
+	Epoch uint64
+}

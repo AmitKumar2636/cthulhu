@@ -20,11 +20,7 @@ func TestDefaultBackendSelectionPureGo(t *testing.T) {
 	if _, ok := backend.(*GoAdapter); !ok {
 		t.Fatalf("NewBackend(BackendKindGo) returned %T, want *GoAdapter", backend)
 	}
-	legacy, err := NewBackend(BackendSelection{Kind: BackendKindLegacy})
-	if err != nil {
-		t.Fatalf("NewBackend(BackendKindLegacy): %v", err)
-	}
-	if _, ok := legacy.(*Adapter); !ok {
-		t.Fatalf("NewBackend(BackendKindLegacy) returned %T, want *Adapter", legacy)
+	if _, err := NewBackend(BackendSelection{Kind: BackendKindLegacy}); err == nil {
+		t.Fatal("NewBackend(BackendKindLegacy) succeeded under -tags atspi_purego, want error")
 	}
 }

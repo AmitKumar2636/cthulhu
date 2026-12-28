@@ -2,6 +2,8 @@
 // Authors: Storm Dragon, Angus Kola
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+//go:build !atspi_purego
+
 #include "adapter_native.h"
 
 // Owned by the native accessible, on the AT-SPI GLib thread. No accessible

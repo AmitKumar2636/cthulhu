@@ -8,6 +8,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -105,6 +106,9 @@ type goAdapterRun struct {
 	tables          *GoTableClient
 	geometry        *GoGeometryClient
 	windowSwitcher  *GoWindowSwitcher
+	keyboard        *GoKeyboardClient
+	transfer        *GoTransferReader
+	focusedSnapshot *GoFocusedSnapshotReader
 	docSlots        *GoDocumentSlots
 	selectedTabs    *GoSelectedBrowserTabs
 	refs            *GoReferenceTable
@@ -134,6 +138,30 @@ type GoAdapter struct {
 	overflow          atomic.Uint64
 	treeInvalidations atomic.Uint64
 	resetEpoch        atomic.Uint64
+
+	foreground        atomic.Pointer[ForegroundState]
+	foregroundChanges chan struct{}
+	foregroundTitle   atomic.Pointer[ForegroundTitle]
+	titleChanges      chan struct{}
+	preferencesPID    atomic.Int64
+
+	secure       atomic.Bool
+	secureMu     sync.Mutex
+	secureCtx    context.Context
+	secureCancel context.CancelFunc
+
+	captureLogger         atomic.Pointer[slog.Logger]
+	captureSound          atomic.Bool
+	captureTextAttributes atomic.Bool
+
+	echoFocus          atomic.Pointer[goEchoFocus]
+	libreOfficeHeaders goLibreOfficeHeaderStore
+
+	// Guarded by stateMu.
+	foregroundWindow  ObjectID
+	activeDocument    ObjectID
+	selectedTabWindow ObjectID
+	navigationEcho    map[ObjectID]uint8
 }
 
 var _ Backend = (*GoAdapter)(nil)
@@ -157,9 +185,15 @@ func NewGoAdapter(cfg GoAdapterConfig) *GoAdapter {
 	if copied.CachePrepareBudget <= 0 {
 		copied.CachePrepareBudget = ATSPICacheWaitBudget
 	}
+	secureCtx, secureCancel := context.WithCancel(context.Background())
 	adapter := &GoAdapter{
-		cfg: copied,
+		cfg:               copied,
+		foregroundChanges: make(chan struct{}, 1),
+		titleChanges:      make(chan struct{}, 1),
+		secureCtx:         secureCtx,
+		secureCancel:      secureCancel,
 	}
+	adapter.captureSound.Store(true)
 	adapter.filter = NewGoEventFilter(GoEventFilterConfig{
 		LookupSnapshot: adapter.lookupCachedSnapshot,
 		OnSelectedTab: func(window, tab ObjectID) {
@@ -554,6 +588,14 @@ func (a *GoAdapter) Start(ctx context.Context) error {
 	geometry.CallTimeout = timeout
 	windowSwitcher := NewGoWindowSwitcherWithRegistry(registry)
 	windowSwitcher.CallTimeout = timeout
+	keyboard := NewGoKeyboardClientWithRegistry(registry)
+	keyboard.CallTimeout = timeout
+	keyboard.Secure = a.isSecureInputActive
+	transfer := NewGoTransferReaderWithRegistry(registry)
+	transfer.CallTimeout = timeout
+	focusedSnapshot := NewGoFocusedSnapshotReaderWithRegistry(registry)
+	focusedSnapshot.CallTimeout = timeout
+	focusedSnapshot.SnapshotFetcher = snapshotFetcher
 
 	docSlots := NewGoDocumentSlots(maxStashedDocuments, func(slot GoDocumentSlot) {
 		if slot.Refs != nil {
@@ -578,6 +620,9 @@ func (a *GoAdapter) Start(ctx context.Context) error {
 		tables:          tables,
 		geometry:        geometry,
 		windowSwitcher:  windowSwitcher,
+		keyboard:        keyboard,
+		transfer:        transfer,
+		focusedSnapshot: focusedSnapshot,
 		docSlots:        docSlots,
 		selectedTabs:    NewGoSelectedBrowserTabs(),
 		refs:            NewGoReferenceTable(),
@@ -618,7 +663,13 @@ func (a *GoAdapter) Stop(ctx context.Context) error {
 	a.tree = nil
 	a.documentTree = nil
 	a.documentTextTree = nil
+	a.foregroundWindow = ObjectID{}
+	a.activeDocument = ObjectID{}
+	a.selectedTabWindow = ObjectID{}
+	clear(a.navigationEcho)
 	a.stateMu.Unlock()
+	a.echoFocus.Store(nil)
+	a.libreOfficeHeaders.reset()
 
 	if run == nil {
 		return nil
@@ -1148,12 +1199,17 @@ func (a *GoAdapter) ResetSecureState() {
 	if a.dispatcher != nil {
 		a.dispatcher.AdvanceSecureEpoch()
 	}
+	a.echoFocus.Store(nil)
 	a.stateMu.Lock()
 	run := a.activeRun
 	hadTree := a.tree != nil || a.documentTree != nil || a.documentTextTree != nil
 	a.tree = nil
 	a.documentTree = nil
 	a.documentTextTree = nil
+	a.foregroundWindow = ObjectID{}
+	a.activeDocument = ObjectID{}
+	a.selectedTabWindow = ObjectID{}
+	clear(a.navigationEcho)
 	a.stateMu.Unlock()
 
 	if hadTree {

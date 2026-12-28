@@ -3,6 +3,8 @@
 // Authors: Storm Dragon, Angus Kola
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+//go:build !atspi_purego
+
 package atspi
 
 import (

@@ -27,12 +27,6 @@ type ForegroundState struct {
 	Epoch  uint64
 }
 
-// SetPreferencesProcess scopes geometry-independent foreground matching to the
-// UI child launched by this reader. Clear it when that child exits.
-func (adapter *Adapter) SetPreferencesProcess(pid int) {
-	adapter.preferencesPID.Store(int64(pid))
-}
-
 func preferencesForegroundMatches(client xorg.Foreground, pid int, preferencesPID int64) bool {
 	return client.Known && client.Window != 0 && preferencesPID > 0 &&
 		int64(pid) == preferencesPID && client.PID == pid

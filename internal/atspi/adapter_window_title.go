@@ -2,15 +2,9 @@
 // Authors: Storm Dragon, Angus Kola
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+//go:build !atspi_purego
+
 package atspi
-
-import "git.stormux.org/storm/cthulhu/internal/platform/xorg"
-
-// ForegroundTitle binds copied title metadata to the foreground ownership epoch.
-type ForegroundTitle struct {
-	Title xorg.WindowTitle
-	Epoch uint64
-}
 
 func (adapter *Adapter) ForegroundTitle() ForegroundTitle {
 	if title := adapter.foregroundTitle.Load(); title != nil {

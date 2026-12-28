@@ -2,14 +2,9 @@
 // Authors: Storm Dragon, Angus Kola
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-package atspi
+//go:build !atspi_purego
 
-// IsEchoEditField requires positive editable metadata. Text roles alone also
-// describe labels and read-only documents; terminals are not edit fields.
-func IsEchoEditField(snapshot Snapshot) bool {
-	return snapshot.Editable && !snapshot.ReadOnly && !snapshot.Defunct &&
-		snapshot.Role != "password text" && snapshot.Role != "terminal"
-}
+package atspi
 
 type echoFocus struct {
 	object, origin, window ObjectID

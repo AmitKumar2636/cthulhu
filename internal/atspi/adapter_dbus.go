@@ -2,6 +2,8 @@
 // Authors: Storm Dragon, Angus Kola
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+//go:build !atspi_purego
+
 package atspi
 
 import (
@@ -18,25 +20,6 @@ const (
 
 	accessibleGetChildrenMethod = "org.a11y.atspi.Accessible.GetChildren"
 )
-
-func dialAccessibilityBus(ctx context.Context) (*dbus.Conn, error) {
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	sessionBus, err := dbus.ConnectSessionBus(dbus.WithContext(ctx))
-	if err != nil {
-		return nil, err
-	}
-	defer sessionBus.Close()
-	var address string
-	if err := sessionBus.Object("org.a11y.Bus", "/org/a11y/bus").CallWithContext(ctx, "org.a11y.Bus.GetAddress", 0).Store(&address); err != nil {
-		return nil, err
-	}
-	if address == "" {
-		return nil, errors.New("AT-SPI bus address is empty")
-	}
-	return dbus.Connect(address, dbus.WithContext(ctx))
-}
 
 // getDBusConn returns the adapter's persistent accessibility-bus connection,
 // dialing it lazily on first use. The mutex is never held during dialing so a
