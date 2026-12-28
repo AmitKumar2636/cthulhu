@@ -78,6 +78,26 @@ print(json.dumps(dict(runtime=str(runtime), mode=stat.S_IMODE(runtime.stat().st_
         self.assertEqual(pause.call_count, 2)
         self.assertFalse(Path(attempts[0]).exists())
 
+    def test_cleanup_retries_on_econnaborted(self):
+        originalCleanup = tempfile.TemporaryDirectory.cleanup
+        attempts = []
+
+        def cleanup(runtime):
+            attempts.append(runtime.name)
+            if len(attempts) == 1:
+                raise ConnectionAbortedError(errno.ECONNABORTED, "Software caused connection abort")
+            originalCleanup(runtime)
+
+        with patch("native_test_session.tempfile.TemporaryDirectory.cleanup", cleanup), \
+                patch("native_test_session.time.sleep") as pause:
+            result = run_private_session(
+                ["dbus-run-session", "--", sys.executable, "-c", "pass"],
+                env=os.environ, capture_output=True, check=True, timeout=15)
+        self.assertEqual(result.returncode, 0)
+        self.assertEqual(len(attempts), 2)
+        self.assertEqual(pause.call_count, 1)
+        self.assertFalse(Path(attempts[0]).exists())
+
     def test_cleanup_does_not_hide_unrelated_errors(self):
         originalCleanup = tempfile.TemporaryDirectory.cleanup
 

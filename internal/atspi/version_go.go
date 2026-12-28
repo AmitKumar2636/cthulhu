@@ -21,7 +21,6 @@ package atspi
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"os"
 	"strconv"
@@ -32,6 +31,9 @@ import (
 	"github.com/godbus/dbus/v5"
 )
 
+// defaultPureGoATSPIVersion is the pure-Go AT-SPI2 protocol baseline fallback
+// returned when no AT_SPI_BUS_ADDRESS is active in the environment (whereas
+// libatspi reports its linked library patch version).
 const (
 	defaultPureGoATSPIVersion = "2.62.0"
 	atspiVersionQueryTimeout  = 250 * time.Millisecond
@@ -42,10 +44,19 @@ var (
 	pureGoVersionCached string
 )
 
+// pureGoBaselineVersion returns the pure-Go AT-SPI2 protocol baseline fallback
+// used when no AT_SPI_BUS_ADDRESS is active (whereas libatspi reports its
+// linked library patch version).
+func pureGoBaselineVersion() string {
+	return defaultPureGoATSPIVersion
+}
+
 // Version returns the AT-SPI version as a numeric major.minor.micro triple.
-// It performs a single short, bounded query against the AT-SPI registry and
-// falls back to defaultPureGoATSPIVersion if the bus or Version property is
-// unavailable or not a numeric triple.
+// When AT_SPI_BUS_ADDRESS is already set in the environment, it performs a
+// single short, bounded query directly against that bus address without calling
+// org.a11y.Bus.GetAddress or triggering auto-activation of org.a11y.Bus.
+// Otherwise it returns defaultPureGoATSPIVersion immediately with zero D-Bus
+// traffic.
 func Version() string {
 	pureGoVersionOnce.Do(func() {
 		pureGoVersionCached = detectPureGoATSPIVersion()
@@ -54,38 +65,28 @@ func Version() string {
 }
 
 func detectPureGoATSPIVersion() string {
+	return detectPureGoATSPIVersionWithDial(dialPureGoAccessibilityBus)
+}
+
+func detectPureGoATSPIVersionWithDial(dial func(ctx context.Context, address string) (*dbus.Conn, error)) string {
+	address := strings.TrimSpace(os.Getenv("AT_SPI_BUS_ADDRESS"))
+	if address == "" || dial == nil {
+		return pureGoBaselineVersion()
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), atspiVersionQueryTimeout)
 	defer cancel()
-	conn, err := dialPureGoAccessibilityBus(ctx)
-	if err != nil {
-		return defaultPureGoATSPIVersion
+	conn, err := dial(ctx, address)
+	if err != nil || conn == nil {
+		return pureGoBaselineVersion()
 	}
 	defer conn.Close()
 	if version, ok := queryRegistryVersion(ctx, GodbusCaller{Conn: conn}); ok {
 		return version
 	}
-	return defaultPureGoATSPIVersion
+	return pureGoBaselineVersion()
 }
 
-func dialPureGoAccessibilityBus(ctx context.Context) (*dbus.Conn, error) {
-	if address := strings.TrimSpace(os.Getenv("AT_SPI_BUS_ADDRESS")); address != "" {
-		return dbus.Connect(address, dbus.WithContext(ctx))
-	}
-	sessionBus, err := dbus.ConnectSessionBus(dbus.WithContext(ctx))
-	if err != nil {
-		return nil, err
-	}
-	defer sessionBus.Close()
-	var address string
-	if err := sessionBus.Object(ATSPIBusService, dbus.ObjectPath(ATSPIBusPath)).
-		CallWithContext(ctx, ATSPIBusIface+".GetAddress", 0).
-		Store(&address); err != nil {
-		return nil, err
-	}
-	address = strings.TrimSpace(address)
-	if address == "" {
-		return nil, errors.New("AT-SPI bus address is empty")
-	}
+func dialPureGoAccessibilityBus(ctx context.Context, address string) (*dbus.Conn, error) {
 	return dbus.Connect(address, dbus.WithContext(ctx))
 }
 

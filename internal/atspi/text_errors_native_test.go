@@ -2,8 +2,6 @@
 // Authors: Storm Dragon, Angus Kola
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-//go:build !atspi_purego
-
 package atspi
 
 import (
@@ -20,7 +18,16 @@ func TestNativeBrowserTextErrors(t *testing.T) {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
 	defer cancel()
-	adapter := New()
+	adapter, err := NewBackend(DefaultBackendSelection())
+	if err != nil {
+		t.Fatal(err)
+	}
+	caretReader, ok := adapter.(interface {
+		ReadDocumentCaret(context.Context, ObjectReference, int, DocumentCaretUnit) (DocumentCaretText, error)
+	})
+	if !ok {
+		t.Fatalf("backend %T does not implement ReadDocumentCaret", adapter)
+	}
 	if err := adapter.Start(ctx); err != nil {
 		t.Fatal(err)
 	}
@@ -56,7 +63,7 @@ func TestNativeBrowserTextErrors(t *testing.T) {
 				if node.Snapshot.CharacterCount == 0 {
 					continue
 				}
-				line, err := adapter.ReadDocumentCaret(ctx, node.Reference, 0, DocumentCaretLine)
+				line, err := caretReader.ReadDocumentCaret(ctx, node.Reference, 0, DocumentCaretLine)
 				if err != nil {
 					t.Fatal(err)
 				}

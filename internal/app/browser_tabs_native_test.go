@@ -2,8 +2,6 @@
 // Authors: Storm Dragon, Angus Kola
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-//go:build !atspi_purego
-
 package app
 
 import (
@@ -25,7 +23,10 @@ func TestNativeBrowserTabs(t *testing.T) {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
-	adapter := atspi.New()
+	adapter, err := atspi.NewBackend(atspi.DefaultBackendSelection())
+	if err != nil {
+		t.Fatal(err)
+	}
 	if err := adapter.Start(ctx); err != nil {
 		t.Fatal(err)
 	}

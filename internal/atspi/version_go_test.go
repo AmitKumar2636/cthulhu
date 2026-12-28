@@ -22,6 +22,10 @@ package atspi
 import (
 	"context"
 	"errors"
+	"net"
+	"path/filepath"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -74,6 +78,109 @@ func TestVersionDefaultFallbackIsNumericTriple(t *testing.T) {
 	if !ok || got != "2.62.0" {
 		t.Fatalf("defaultPureGoATSPIVersion = %q parsed as (%q, %v), want (\"2.62.0\", true)", defaultPureGoATSPIVersion, got, ok)
 	}
+	if baseline := pureGoBaselineVersion(); baseline != defaultPureGoATSPIVersion {
+		t.Fatalf("pureGoBaselineVersion() = %q, want %q", baseline, defaultPureGoATSPIVersion)
+	}
+}
+
+func resetPureGoVersionCacheForTest(t *testing.T) {
+	t.Helper()
+	pureGoVersionOnce = sync.Once{}
+	pureGoVersionCached = ""
+	t.Cleanup(func() {
+		pureGoVersionOnce = sync.Once{}
+		pureGoVersionCached = ""
+	})
+}
+
+func TestVersionEmptyBusAddressZeroDBusActivation(t *testing.T) {
+	resetPureGoVersionCacheForTest(t)
+
+	sockPath := filepath.Join(t.TempDir(), "session-bus.sock")
+	listener, err := net.Listen("unix", sockPath)
+	if err != nil {
+		t.Fatalf("listen unix socket: %v", err)
+	}
+	var accepted atomic.Int32
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for {
+			conn, err := listener.Accept()
+			if err != nil {
+				return
+			}
+			accepted.Add(1)
+			_ = conn.Close()
+		}
+	}()
+	t.Cleanup(func() {
+		_ = listener.Close()
+		<-done
+	})
+
+	t.Setenv("AT_SPI_BUS_ADDRESS", "")
+	t.Setenv("DBUS_SESSION_BUS_ADDRESS", "unix:path="+sockPath)
+
+	got := Version()
+	if got != defaultPureGoATSPIVersion {
+		t.Fatalf("Version() = %q, want %q", got, defaultPureGoATSPIVersion)
+	}
+	if _, ok := parseATSPIVersionTriple(got); !ok {
+		t.Fatalf("Version() = %q is not a valid numeric triple", got)
+	}
+	if count := accepted.Load(); count != 0 {
+		t.Fatalf("expected 0 session D-Bus connection attempts when AT_SPI_BUS_ADDRESS is empty, got %d", count)
+	}
+}
+
+func TestVersionDetectPureGoATSPIVersionDialBehavior(t *testing.T) {
+	t.Run("empty AT_SPI_BUS_ADDRESS never dials", func(t *testing.T) {
+		t.Setenv("AT_SPI_BUS_ADDRESS", "")
+		got := detectPureGoATSPIVersionWithDial(func(context.Context, string) (*dbus.Conn, error) {
+			t.Fatal("dial must not be called when AT_SPI_BUS_ADDRESS is empty")
+			return nil, nil
+		})
+		if got != defaultPureGoATSPIVersion {
+			t.Fatalf("detectPureGoATSPIVersionWithDial() = %q, want %q", got, defaultPureGoATSPIVersion)
+		}
+	})
+
+	t.Run("whitespace AT_SPI_BUS_ADDRESS never dials", func(t *testing.T) {
+		t.Setenv("AT_SPI_BUS_ADDRESS", "  \t\n ")
+		got := detectPureGoATSPIVersionWithDial(func(context.Context, string) (*dbus.Conn, error) {
+			t.Fatal("dial must not be called when AT_SPI_BUS_ADDRESS is whitespace")
+			return nil, nil
+		})
+		if got != defaultPureGoATSPIVersion {
+			t.Fatalf("detectPureGoATSPIVersionWithDial() = %q, want %q", got, defaultPureGoATSPIVersion)
+		}
+	})
+
+	t.Run("set AT_SPI_BUS_ADDRESS dials exact address and falls back on dial error", func(t *testing.T) {
+		t.Setenv("AT_SPI_BUS_ADDRESS", "  unix:path=/tmp/test-atspi-bus  ")
+		var dialedAddress string
+		var sawDeadline bool
+		dialCalls := 0
+		got := detectPureGoATSPIVersionWithDial(func(ctx context.Context, address string) (*dbus.Conn, error) {
+			dialCalls++
+			dialedAddress = address
+			_, sawDeadline = ctx.Deadline()
+			return nil, errors.New("dial failed")
+		})
+		if dialCalls != 1 {
+			t.Fatalf("dialCalls = %d, want 1", dialCalls)
+		}
+		if dialedAddress != "unix:path=/tmp/test-atspi-bus" {
+			t.Fatalf("dialedAddress = %q, want %q", dialedAddress, "unix:path=/tmp/test-atspi-bus")
+		}
+		if !sawDeadline {
+			t.Fatal("expected bounded context deadline when dialing AT_SPI_BUS_ADDRESS")
+		}
+		if got != defaultPureGoATSPIVersion {
+			t.Fatalf("detectPureGoATSPIVersionWithDial() = %q, want %q", got, defaultPureGoATSPIVersion)
+		}
+	})
 }
 
 func TestVersionQueryRegistryVersion(t *testing.T) {

@@ -2,8 +2,6 @@
 // Authors: Storm Dragon, Angus Kola
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-//go:build !atspi_purego
-
 package atspi
 
 import (
@@ -21,7 +19,23 @@ func TestNativeFirefoxBaseline(t *testing.T) {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 35*time.Second)
 	defer cancel()
-	adapter := New()
+	adapter, err := NewBackend(DefaultBackendSelection())
+	if err != nil {
+		t.Fatal(err)
+	}
+	docContextCapturer, ok := adapter.(interface {
+		CaptureDocumentContext(context.Context, ObjectID) (DocumentContext, error)
+	})
+	if !ok {
+		t.Fatalf("backend %T does not implement CaptureDocumentContext", adapter)
+	}
+	caretOps, ok := adapter.(interface {
+		ReadDocumentCaret(context.Context, ObjectReference, int, DocumentCaretUnit) (DocumentCaretText, error)
+		SetDocumentCaretPosition(context.Context, ObjectReference, ObjectID, int) error
+	})
+	if !ok {
+		t.Fatalf("backend %T does not implement document caret operations", adapter)
+	}
 	if err := adapter.Start(ctx); err != nil {
 		t.Fatal(err)
 	}
@@ -43,7 +57,7 @@ func TestNativeFirefoxBaseline(t *testing.T) {
 	var tree *AccessibleTree
 	for ctx.Err() == nil {
 		tree, err = adapter.CaptureDesktop(ctx)
-		if err == nil && findNamedReference(t, tree, "Firefox baseline heading").Valid() {
+		if err == nil && findFirefoxNamedReference(t, tree, "Firefox baseline heading").Valid() {
 			break
 		}
 		time.Sleep(200 * time.Millisecond)
@@ -51,7 +65,7 @@ func TestNativeFirefoxBaseline(t *testing.T) {
 	if err != nil {
 		t.Fatalf("capture Firefox desktop: %v", err)
 	}
-	heading := findNamedReference(t, tree, "Firefox baseline heading")
+	heading := findFirefoxNamedReference(t, tree, "Firefox baseline heading")
 	if !heading.Valid() {
 		t.Fatal("Firefox page heading absent from AT-SPI tree")
 	}
@@ -78,7 +92,7 @@ func TestNativeFirefoxBaseline(t *testing.T) {
 		t.Fatal("Firefox paragraph absent from document")
 	}
 	for _, name := range []string{"Firefox baseline link", "Firefox baseline entry"} {
-		if !findNamedReference(t, tree, name).Valid() {
+		if !findFirefoxNamedReference(t, tree, name).Valid() {
 			t.Errorf("Firefox page object %q absent", name)
 		}
 	}
@@ -102,7 +116,7 @@ chromeFocus:
 			if event.Type != FocusEvent && event.Type != FocusedStateEvent {
 				continue
 			}
-			if _, err := adapter.CaptureDocumentContext(ctx, event.Source.ID()); err != ErrNotInDocument {
+			if _, err := docContextCapturer.CaptureDocumentContext(ctx, event.Source.ID()); err != ErrNotInDocument {
 				t.Fatalf("Firefox chrome %q belongs to page document: %v", event.Source.Name, err)
 			}
 			if !event.Source.Autocomplete || !event.Source.HasPopup || !event.Source.Editable {
@@ -134,7 +148,7 @@ chromeFocus:
 					continue
 				}
 				wait.Stop()
-				owner, err := adapter.CaptureDocumentContext(ctx, event.Source.ID())
+				owner, err := docContextCapturer.CaptureDocumentContext(ctx, event.Source.ID())
 				if err != nil || !owner.Document.Valid() {
 					t.Fatalf("Firefox page focus context: %v", err)
 				}
@@ -142,18 +156,18 @@ chromeFocus:
 				if err != nil {
 					t.Fatalf("Firefox focused document capture: %v", err)
 				}
-				ref := findNamedReference(t, page, "Firefox baseline heading")
+				ref := findFirefoxNamedReference(t, page, "Firefox baseline heading")
 				if !ref.Valid() {
 					t.Fatal("Firefox heading missing from focused document capture")
 				}
 				for _, name := range []string{"Firefox baseline heading", "Firefox baseline link"} {
-					object := findNamedReference(t, page, name)
+					object := findFirefoxNamedReference(t, page, name)
 					snapshot, err := page.Resolve(object)
 					if err != nil || snapshot.CharacterCount == 0 {
 						t.Fatalf("browse text metrics missing for %q: count=%d err=%v", name, snapshot.CharacterCount, err)
 					}
 				}
-				inline := findNamedReference(t, page, "Inline message link")
+				inline := findFirefoxNamedReference(t, page, "Inline message link")
 				parent, ok, err := page.Parent(inline)
 				if err != nil || !ok {
 					t.Fatalf("inline parent: %v", err)
@@ -162,7 +176,7 @@ chromeFocus:
 				if err != nil || len(mixed.TextChildren) != 1 || mixed.TextChildren[0].Offset != 13 || mixed.TextChildren[0].Child != inline.ID() {
 					t.Fatalf("mixed native text offsets: children=%v err=%v", mixed.TextChildren, err)
 				}
-				mixedLine, err := adapter.ReadDocumentCaret(ctx, parent, 0, DocumentCaretBrailleLine)
+				mixedLine, err := caretOps.ReadDocumentCaret(ctx, parent, 0, DocumentCaretBrailleLine)
 				if err != nil || mixedLine.RawText != "Mixed before \ufffc after." {
 					t.Fatalf("mixed native line=%q err=%v", mixedLine.RawText, err)
 				}
@@ -171,7 +185,7 @@ chromeFocus:
 				if !mixedLine.Expanded || strings.ContainsRune(mixedLine.Text, '\ufffc') || !strings.Contains(mixedLine.Text, "Inline message link") {
 					t.Fatalf("mixed braille line not expanded: %+v", mixedLine)
 				}
-				if err := adapter.SetDocumentCaretPosition(ctx, parent, event.Source.ID(), 0); err != nil {
+				if err := caretOps.SetDocumentCaretPosition(ctx, parent, event.Source.ID(), 0); err != nil {
 					t.Fatalf("place mixed-line caret: %v", err)
 				}
 				caretDeadline := time.NewTimer(3 * time.Second)
@@ -200,7 +214,7 @@ chromeFocus:
 					t.Fatal(err)
 				}
 				for _, name := range []string{"Firefox baseline heading", "Firefox baseline link"} {
-					item, err := page.Resolve(findNamedReference(t, page, name))
+					item, err := page.Resolve(findFirefoxNamedReference(t, page, name))
 					if err != nil || item.CharacterCount != len([]rune(name)) {
 						t.Errorf("Firefox document text metadata for %q: characters=%d err=%v", name, item.CharacterCount, err)
 					}
@@ -214,7 +228,7 @@ chromeFocus:
 				if !paragraph.Valid() {
 					t.Fatal("Firefox paragraph missing from focused document capture")
 				}
-				line, err := adapter.ReadDocumentCaret(ctx, paragraph, 0, DocumentCaretBrailleLine)
+				line, err := caretOps.ReadDocumentCaret(ctx, paragraph, 0, DocumentCaretBrailleLine)
 				if err != nil || strings.TrimSpace(line.Text) != "Firefox baseline paragraph." {
 					t.Fatalf("Firefox paragraph line=%q err=%v", line.Text, err)
 				}
@@ -229,4 +243,37 @@ chromeFocus:
 		wait.Stop()
 	}
 	t.Fatal("Firefox page focus unreachable from address bar with Tab")
+}
+
+func findFirefoxNamedReference(t *testing.T, tree *AccessibleTree, name string) ObjectReference {
+	t.Helper()
+	root, err := tree.Root()
+	if err != nil {
+		t.Fatal(err)
+	}
+	pending := []ObjectReference{root}
+	for len(pending) != 0 {
+		last := len(pending) - 1
+		current := pending[last]
+		pending = pending[:last]
+		snapshot, resolveErr := tree.Resolve(current)
+		if resolveErr != nil {
+			t.Fatal(resolveErr)
+		}
+		if snapshot.Name == name {
+			return current
+		}
+		child, ok, childErr := tree.FirstChild(current)
+		if childErr != nil {
+			t.Fatal(childErr)
+		}
+		for ok {
+			pending = append(pending, child)
+			child, ok, childErr = tree.NextSibling(child)
+			if childErr != nil {
+				t.Fatal(childErr)
+			}
+		}
+	}
+	return ObjectReference{}
 }

@@ -2,8 +2,6 @@
 // Authors: Storm Dragon, Angus Kola
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-//go:build !atspi_purego
-
 package app
 
 import (
@@ -21,13 +19,37 @@ import (
 	"git.stormux.org/storm/cthulhu/internal/review"
 )
 
+type browserFindRecordingAdapter struct {
+	Adapter
+	events chan atspi.Event
+}
+
+func (adapter *browserFindRecordingAdapter) Events() <-chan atspi.Event { return adapter.events }
+
+func (adapter *browserFindRecordingAdapter) Foreground() atspi.ForegroundState {
+	if monitor, ok := adapter.Adapter.(foregroundMonitor); ok {
+		return monitor.Foreground()
+	}
+	return atspi.ForegroundState{}
+}
+
+func (adapter *browserFindRecordingAdapter) ForegroundChanges() <-chan struct{} {
+	if monitor, ok := adapter.Adapter.(foregroundMonitor); ok {
+		return monitor.ForegroundChanges()
+	}
+	return nil
+}
+
 func TestNativeBrowserFind(t *testing.T) {
 	if os.Getenv("CTHULHU_NATIVE_BROWSER") != "1" && os.Getenv("CTHULHU_NATIVE_FIREFOX") != "1" {
 		t.Skip("requires private browser session")
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
 	defer cancel()
-	adapter := atspi.New()
+	adapter, err := atspi.NewBackend(atspi.DefaultBackendSelection())
+	if err != nil {
+		t.Fatal(err)
+	}
 	if err := adapter.Start(ctx); err != nil {
 		t.Fatal(err)
 	}
@@ -50,7 +72,11 @@ func TestNativeBrowserFind(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer worker.Stop(context.Background())
-	browser := newBrowserModeController(listener, commands, adapter)
+	capturer, ok := adapter.(documentContextCapturer)
+	if !ok {
+		t.Fatalf("backend %T does not implement documentContextCapturer", adapter)
+	}
+	browser := newBrowserModeController(listener, commands, capturer)
 	if err := browser.Start(ctx); err != nil {
 		t.Fatal(err)
 	}
@@ -62,7 +88,7 @@ func TestNativeBrowserFind(t *testing.T) {
 	}
 	defer logFile.Close()
 	t.Logf("diagnostics: %s", logFile.Name())
-	probe := &menuRecordingAdapter{Adapter: adapter, events: make(chan atspi.Event, 256)}
+	probe := &browserFindRecordingAdapter{Adapter: adapter, events: make(chan atspi.Event, 256)}
 	pumpDone := make(chan struct{})
 	go func() {
 		defer close(pumpDone)

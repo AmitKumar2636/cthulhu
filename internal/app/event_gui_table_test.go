@@ -15,8 +15,6 @@
 // You should have received a copy of the GNU General Public License along with
 // this program. If not, see <https://www.gnu.org/licenses/gpl-3.0.html>.
 
-//go:build !atspi_purego
-
 package app
 
 import (
@@ -40,7 +38,10 @@ func TestNativeGUIListTableSpeech(t *testing.T) {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
 	defer cancel()
-	adapter := atspi.New()
+	adapter, err := atspi.NewBackend(atspi.DefaultBackendSelection())
+	if err != nil {
+		t.Fatal(err)
+	}
 	if err := adapter.Start(ctx); err != nil {
 		t.Fatal(err)
 	}

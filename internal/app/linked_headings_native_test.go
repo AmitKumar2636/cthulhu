@@ -1,5 +1,3 @@
-//go:build !atspi_purego
-
 package app
 
 import (
@@ -25,7 +23,16 @@ func TestNativeLinkedHeadings(t *testing.T) {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 40*time.Second)
 	defer cancel()
-	adapter := atspi.New()
+	adapter, err := atspi.NewBackend(atspi.DefaultBackendSelection())
+	if err != nil {
+		t.Fatal(err)
+	}
+	activator, ok := adapter.(interface {
+		ActivateDocumentObject(context.Context, atspi.ObjectReference, atspi.ObjectID) error
+	})
+	if !ok {
+		t.Fatalf("backend %T does not implement ActivateDocumentObject", adapter)
+	}
 	if err := adapter.Start(ctx); err != nil {
 		t.Fatal(err)
 	}
@@ -180,7 +187,7 @@ func TestNativeLinkedHeadings(t *testing.T) {
 		if err != nil || link.Role != "link" {
 			t.Fatalf("activation target = %+v, %v", link, err)
 		}
-		if err := adapter.ActivateDocumentObject(ctx, target, focus); err != nil {
+		if err := activator.ActivateDocumentObject(ctx, target, focus); err != nil {
 			t.Fatalf("activate %s: %v", tc.name, err)
 		}
 		for {
@@ -214,7 +221,7 @@ func TestNativeLinkedHeadings(t *testing.T) {
 	}
 }
 
-func testLinkedHeadingSoundGeometry(t *testing.T, ctx context.Context, adapter *atspi.Adapter, focus atspi.ObjectID) {
+func testLinkedHeadingSoundGeometry(t *testing.T, ctx context.Context, adapter atspi.Backend, focus atspi.ObjectID) {
 	t.Helper()
 	tree, err := adapter.CaptureDocument(ctx, focus)
 	if err != nil {
