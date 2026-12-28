@@ -315,6 +315,54 @@ func TestGoAdapterM4Integration(t *testing.T) {
 		t.Fatalf("Properties capability = %v, want unknown", got)
 	}
 
+	// Confirm all 6 M4 clients are wired exclusively to ProviderRegistry
+	// (no direct Caller fallback) and route calls through the registry.
+	if adapter.Actions().Registry != run.registry || adapter.Actions().Caller != nil {
+		t.Fatalf("Actions client not exclusively registry-backed: Registry=%p (want %p), Caller=%v",
+			adapter.Actions().Registry, run.registry, adapter.Actions().Caller)
+	}
+	if adapter.Selections().Registry != run.registry || adapter.Selections().Caller != nil {
+		t.Fatalf("Selections client not exclusively registry-backed: Registry=%p (want %p), Caller=%v",
+			adapter.Selections().Registry, run.registry, adapter.Selections().Caller)
+	}
+	if adapter.Values().Registry != run.registry || adapter.Values().Caller != nil {
+		t.Fatalf("Values client not exclusively registry-backed: Registry=%p (want %p), Caller=%v",
+			adapter.Values().Registry, run.registry, adapter.Values().Caller)
+	}
+	if adapter.Tables().Registry != run.registry || adapter.Tables().Caller != nil {
+		t.Fatalf("Tables client not exclusively registry-backed: Registry=%p (want %p), Caller=%v",
+			adapter.Tables().Registry, run.registry, adapter.Tables().Caller)
+	}
+	if adapter.Geometry().Registry != run.registry || adapter.Geometry().Caller != nil {
+		t.Fatalf("Geometry client not exclusively registry-backed: Registry=%p (want %p), Caller=%v",
+			adapter.Geometry().Registry, run.registry, adapter.Geometry().Caller)
+	}
+	if adapter.WindowSwitcher().Registry != run.registry || adapter.WindowSwitcher().Caller != nil {
+		t.Fatalf("WindowSwitcher client not exclusively registry-backed: Registry=%p (want %p), Caller=%v",
+			adapter.WindowSwitcher().Registry, run.registry, adapter.WindowSwitcher().Caller)
+	}
+
+	run.registry.MarkProviderHung(bus, time.Now())
+	if _, err := adapter.Actions().ListActions(ctx, btnID); !errors.Is(err, ErrProviderHung) {
+		t.Fatalf("Actions.ListActions while hung = %v, want ErrProviderHung", err)
+	}
+	if _, err := adapter.Selections().GetNSelectedChildren(ctx, docID); !errors.Is(err, ErrProviderHung) {
+		t.Fatalf("Selections.GetNSelectedChildren while hung = %v, want ErrProviderHung", err)
+	}
+	if _, err := adapter.Values().ReadValue(ctx, docID); !errors.Is(err, ErrProviderHung) {
+		t.Fatalf("Values.ReadValue while hung = %v, want ErrProviderHung", err)
+	}
+	if _, err := adapter.Tables().ReadTableSummary(ctx, tableID); !errors.Is(err, ErrProviderHung) {
+		t.Fatalf("Tables.ReadTableSummary while hung = %v, want ErrProviderHung", err)
+	}
+	if _, err := adapter.Geometry().GetExtents(ctx, docID, ATSPICoordScreen); !errors.Is(err, ErrProviderHung) {
+		t.Fatalf("Geometry.GetExtents while hung = %v, want ErrProviderHung", err)
+	}
+	// WindowSwitcher reads desktop root via Registry.shared and skips hung per-app queries via Registry.
+	if windows, err := adapter.WindowSwitcher().ListTopLevelWindows(ctx, desktopID, 10, 10); err != nil || len(windows) != 0 {
+		t.Fatalf("WindowSwitcher.ListTopLevelWindows while hung = %#v, %v, want empty slice and nil error", windows, err)
+	}
+
 	if err := adapter.Stop(ctx); err != nil {
 		t.Fatalf("Stop: %v", err)
 	}

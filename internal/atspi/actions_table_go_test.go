@@ -10,7 +10,9 @@ import (
 	"math"
 	"reflect"
 	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/godbus/dbus/v5"
 )
@@ -656,4 +658,450 @@ func TestGoTableSummaryCellInfoAndQuirks(t *testing.T) {
 			t.Fatalf("FilterVisibleTableColumns(nil showing) = %v, want nil", got)
 		}
 	})
+}
+
+type p2pTestHarness struct {
+	registry *ProviderRegistry
+	shared   *fakeControlsCaller
+	direct   *fakeControlsCaller
+	dials    atomic.Int32
+	closes   atomic.Int32
+	nowMu    sync.Mutex
+	nowTime  time.Time
+}
+
+func newP2PTestHarness(t *testing.T, bus, addr string, p2pHandler func(context.Context, DBusCall) ([]any, error)) *p2pTestHarness {
+	t.Helper()
+	h := &p2pTestHarness{
+		nowTime: time.Unix(1000, 0),
+	}
+	h.shared = &fakeControlsCaller{
+		handler: func(_ context.Context, call DBusCall) ([]any, error) {
+			if call.Method == ATSPIApplicationBusAddress && call.BusName == bus {
+				return []any{addr}, nil
+			}
+			t.Errorf("unexpected shared-bus call %s on %s%s (expected P2P routing)", call.Method, call.BusName, call.Path)
+			return nil, dbus.Error{Name: "org.freedesktop.DBus.Error.UnknownMethod"}
+		},
+	}
+	h.direct = &fakeControlsCaller{
+		handler: p2pHandler,
+	}
+	h.registry = NewProviderRegistry(h.shared)
+	h.registry.now = func() time.Time {
+		h.nowMu.Lock()
+		defer h.nowMu.Unlock()
+		return h.nowTime
+	}
+	h.registry.dialProvider = func(_ context.Context, gotAddr string) (DBusCaller, func() error, error) {
+		if gotAddr != addr {
+			t.Errorf("dialProvider address = %q, want %q", gotAddr, addr)
+		}
+		h.dials.Add(1)
+		return h.direct, func() error {
+			h.closes.Add(1)
+			return nil
+		}, nil
+	}
+	t.Cleanup(func() { _ = h.registry.Close() })
+	return h
+}
+
+func (h *p2pTestHarness) totalCalls(c *fakeControlsCaller) int {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return len(c.calls)
+}
+
+func TestGoActionRegistryP2PRoutingAndErrors(t *testing.T) {
+	bus := ":1.201"
+	addr := "unix:path=/tmp/cthulhu-action-p2p.sock"
+	id := NewObjectID(bus, "/org/a11y/atspi/accessible/btn")
+	var failErr error
+	var failMu sync.Mutex
+	setErr := func(e error) {
+		failMu.Lock()
+		failErr = e
+		failMu.Unlock()
+	}
+
+	h := newP2PTestHarness(t, bus, addr, func(_ context.Context, call DBusCall) ([]any, error) {
+		failMu.Lock()
+		e := failErr
+		failMu.Unlock()
+		if e != nil {
+			return nil, e
+		}
+		switch call.Method {
+		case dbusPropertiesGetMethod:
+			if call.Args[0] == ATSPIActionIface && call.Args[1] == "NActions" {
+				return []any{dbus.MakeVariant(int32(1))}, nil
+			}
+		case atspiActionGetNameMethod:
+			return []any{"click"}, nil
+		case atspiActionGetDescriptionMethod, atspiActionGetKeyBindMethod:
+			return []any{""}, nil
+		case atspiActionDoActionMethod:
+			return []any{true}, nil
+		}
+		return nil, dbus.Error{Name: "org.freedesktop.DBus.Error.UnknownMethod"}
+	})
+
+	fallbackCaller := &fakeControlsCaller{
+		handler: func(_ context.Context, call DBusCall) ([]any, error) {
+			t.Fatalf("fallback Caller must not be used when Registry is set (saw %s)", call.Method)
+			return nil, nil
+		},
+	}
+	client := NewGoActionClientWithRegistry(h.registry)
+	client.Caller = fallbackCaller
+	ctx := context.Background()
+
+	actions, err := client.ListActions(ctx, id)
+	if err != nil || len(actions) != 1 || actions[0].Name != "click" {
+		t.Fatalf("ListActions via P2P = (%+v, %v), want single click action", actions, err)
+	}
+	if err := client.DoAction(ctx, id, 0); err != nil {
+		t.Fatalf("DoAction via P2P failed: %v", err)
+	}
+	if h.dials.Load() != 1 {
+		t.Fatalf("P2P dials = %d, want 1", h.dials.Load())
+	}
+	if got := h.shared.callCount(ATSPIApplicationBusAddress); got != 1 {
+		t.Fatalf("GetApplicationBusAddress calls = %d, want 1", got)
+	}
+	if got := h.totalCalls(fallbackCaller); got != 0 {
+		t.Fatalf("fallback caller calls = %d, want 0", got)
+	}
+	gen1, ok := h.registry.Generation(bus)
+	if !ok || gen1 != 1 {
+		t.Fatalf("initial generation = (%d, %v), want (1, true)", gen1, ok)
+	}
+
+	// Unsupported error caches capability on the current generation.
+	setErr(dbus.Error{Name: "org.freedesktop.DBus.Error.UnknownInterface"})
+	if _, err := client.ListActions(ctx, id); !errors.Is(err, ErrDBusUnsupported) {
+		t.Fatalf("unsupported err = %v, want ErrDBusUnsupported", err)
+	}
+	if capState := h.registry.InterfaceCapability(bus, ATSPIActionIface); capState != InterfaceCapabilityUnsupported {
+		t.Fatalf("cached Action capability = %v, want unsupported", capState)
+	}
+
+	// Service-gone invalidates provider, closes P2P route, and bumps generation.
+	setErr(dbus.Error{Name: "org.freedesktop.DBus.Error.ServiceUnknown"})
+	if err := client.DoAction(ctx, id, 0); !errors.Is(err, ErrDBusServiceGone) {
+		t.Fatalf("service gone err = %v, want ErrDBusServiceGone", err)
+	}
+	gen2, ok := h.registry.Generation(bus)
+	if !ok || gen2 <= gen1 {
+		t.Fatalf("generation after ServiceUnknown = (%d, %v), want > %d", gen2, ok, gen1)
+	}
+	if h.closes.Load() != 1 {
+		t.Fatalf("P2P route closes = %d, want 1", h.closes.Load())
+	}
+	if capState := h.registry.InterfaceCapability(bus, ATSPIActionIface); capState != InterfaceCapabilityUnknown {
+		t.Fatalf("Action capability after invalidation = %v, want unknown", capState)
+	}
+
+	// Hung cooldown short-circuits without dialing or invoking P2P caller.
+	h.registry.MarkProviderHung(bus, h.nowTime)
+	callsBefore := h.totalCalls(h.direct)
+	if err := client.DoAction(ctx, id, 0); !errors.Is(err, ErrProviderHung) {
+		t.Fatalf("hung err = %v, want ErrProviderHung", err)
+	}
+	if h.totalCalls(h.direct) != callsBefore || h.dials.Load() != 1 {
+		t.Fatalf("hung provider must not be dialed or called")
+	}
+}
+
+func TestGoSelectionRegistryP2PRoutingAndErrors(t *testing.T) {
+	bus := ":1.202"
+	addr := "unix:path=/tmp/cthulhu-selection-p2p.sock"
+	listID := NewObjectID(bus, "/org/a11y/atspi/accessible/list")
+	childPath := dbus.ObjectPath("/org/a11y/atspi/accessible/item0")
+	var failErr error
+	var failMu sync.Mutex
+	setErr := func(e error) {
+		failMu.Lock()
+		failErr = e
+		failMu.Unlock()
+	}
+
+	h := newP2PTestHarness(t, bus, addr, func(_ context.Context, call DBusCall) ([]any, error) {
+		failMu.Lock()
+		e := failErr
+		failMu.Unlock()
+		if e != nil {
+			return nil, e
+		}
+		switch call.Method {
+		case dbusPropertiesGetMethod:
+			if call.Args[0] == ATSPISelectionIface && call.Args[1] == "NSelectedChildren" {
+				return []any{dbus.MakeVariant(int32(1))}, nil
+			}
+		case atspiSelectionGetSelectedChild:
+			return []any{[]any{bus, childPath}}, nil
+		case atspiSelectionIsChildSelected, atspiSelectionSelectChild, atspiSelectionDeselectChild:
+			return []any{true}, nil
+		}
+		return nil, dbus.Error{Name: "org.freedesktop.DBus.Error.UnknownMethod"}
+	})
+
+	fallbackCaller := &fakeControlsCaller{
+		handler: func(_ context.Context, call DBusCall) ([]any, error) {
+			t.Fatalf("fallback Caller must not be used when Registry is set (saw %s)", call.Method)
+			return nil, nil
+		},
+	}
+	client := NewGoSelectionClientWithRegistry(h.registry)
+	client.Caller = fallbackCaller
+	ctx := context.Background()
+
+	n, err := client.GetNSelectedChildren(ctx, listID)
+	if err != nil || n != 1 {
+		t.Fatalf("GetNSelectedChildren via P2P = (%d, %v), want (1, nil)", n, err)
+	}
+	child, err := client.GetSelectedChild(ctx, listID, 0)
+	if err != nil || child != NewObjectID(bus, string(childPath)) {
+		t.Fatalf("GetSelectedChild via P2P = (%+v, %v)", child, err)
+	}
+	if ok, err := client.IsChildSelected(ctx, listID, 0); err != nil || !ok {
+		t.Fatalf("IsChildSelected via P2P = (%v, %v)", ok, err)
+	}
+	if ok, err := client.SelectChild(ctx, listID, 1); err != nil || !ok {
+		t.Fatalf("SelectChild via P2P = (%v, %v)", ok, err)
+	}
+	if ok, err := client.DeselectChild(ctx, listID, 1); err != nil || !ok {
+		t.Fatalf("DeselectChild via P2P = (%v, %v)", ok, err)
+	}
+	if h.dials.Load() != 1 || h.totalCalls(fallbackCaller) != 0 {
+		t.Fatalf("expected 1 P2P dial and 0 fallback calls, got dials=%d fallback=%d", h.dials.Load(), h.totalCalls(fallbackCaller))
+	}
+
+	gen1, _ := h.registry.Generation(bus)
+	setErr(dbus.Error{Name: "org.freedesktop.DBus.Error.NoReply"})
+	if _, err := client.SelectChild(ctx, listID, 0); !errors.Is(err, ErrDBusUnanswered) {
+		t.Fatalf("NoReply err = %v, want ErrDBusUnanswered", err)
+	}
+	if _, err := client.GetNSelectedChildren(ctx, listID); !errors.Is(err, ErrProviderHung) {
+		t.Fatalf("cooldown err = %v, want ErrProviderHung", err)
+	}
+
+	// Advance past cooldown and trigger ServiceUnknown -> generation bump.
+	h.nowMu.Lock()
+	h.nowTime = h.nowTime.Add(providerHungCooldown + time.Second)
+	h.nowMu.Unlock()
+	setErr(dbus.Error{Name: "org.freedesktop.DBus.Error.NameHasNoOwner"})
+	if _, err := client.GetNSelectedChildren(ctx, listID); !errors.Is(err, ErrDBusServiceGone) {
+		t.Fatalf("NameHasNoOwner err = %v, want ErrDBusServiceGone", err)
+	}
+	if gen2, _ := h.registry.Generation(bus); gen2 <= gen1 {
+		t.Fatalf("generation = %d, want > %d", gen2, gen1)
+	}
+}
+
+func TestGoValueRegistryP2PRoutingAndErrors(t *testing.T) {
+	bus := ":1.203"
+	addr := "unix:path=/tmp/cthulhu-value-p2p.sock"
+	sliderID := NewObjectID(bus, "/org/a11y/atspi/accessible/slider")
+	var failErr error
+	var failMu sync.Mutex
+	setErr := func(e error) {
+		failMu.Lock()
+		failErr = e
+		failMu.Unlock()
+	}
+
+	h := newP2PTestHarness(t, bus, addr, func(_ context.Context, call DBusCall) ([]any, error) {
+		failMu.Lock()
+		e := failErr
+		failMu.Unlock()
+		if e != nil {
+			return nil, e
+		}
+		if call.Method == dbusPropertiesGetMethod && call.Args[0] == ATSPIValueIface {
+			switch call.Args[1] {
+			case "CurrentValue":
+				return []any{dbus.MakeVariant(float64(25))}, nil
+			case "MinimumValue":
+				return []any{dbus.MakeVariant(float64(0))}, nil
+			case "MaximumValue":
+				return []any{dbus.MakeVariant(float64(100))}, nil
+			case "MinimumIncrement":
+				return []any{dbus.MakeVariant(float64(5))}, nil
+			}
+		}
+		return nil, dbus.Error{Name: "org.freedesktop.DBus.Error.UnknownProperty"}
+	})
+
+	fallbackCaller := &fakeControlsCaller{
+		handler: func(_ context.Context, call DBusCall) ([]any, error) {
+			t.Fatalf("fallback Caller must not be used when Registry is set (saw %s)", call.Method)
+			return nil, nil
+		},
+	}
+	client := NewGoValueClientWithRegistry(h.registry)
+	client.Caller = fallbackCaller
+	ctx := context.Background()
+
+	got, err := client.ReadValue(ctx, sliderID)
+	want := GoValueInfo{Current: 25, Min: 0, Max: 100, MinIncrement: 5, HasIncrement: true}
+	if err != nil || got != want {
+		t.Fatalf("ReadValue via P2P = (%+v, %v), want %+v", got, err, want)
+	}
+	if h.dials.Load() != 1 || h.totalCalls(fallbackCaller) != 0 {
+		t.Fatalf("expected 1 P2P dial and 0 fallback calls, got dials=%d fallback=%d", h.dials.Load(), h.totalCalls(fallbackCaller))
+	}
+
+	setErr(dbus.Error{Name: "org.freedesktop.DBus.Error.UnknownInterface"})
+	if _, err := client.ReadValue(ctx, sliderID); !errors.Is(err, ErrDBusUnsupported) {
+		t.Fatalf("unsupported err = %v, want ErrDBusUnsupported", err)
+	}
+	if capState := h.registry.InterfaceCapability(bus, ATSPIValueIface); capState != InterfaceCapabilityUnsupported {
+		t.Fatalf("cached Value capability = %v, want unsupported", capState)
+	}
+
+	gen1, _ := h.registry.Generation(bus)
+	setErr(dbus.Error{Name: "org.freedesktop.DBus.Error.ServiceUnknown"})
+	if _, err := client.ReadValue(ctx, sliderID); !errors.Is(err, ErrDBusServiceGone) {
+		t.Fatalf("ServiceUnknown err = %v, want ErrDBusServiceGone", err)
+	}
+	if gen2, _ := h.registry.Generation(bus); gen2 <= gen1 {
+		t.Fatalf("generation = %d, want > %d", gen2, gen1)
+	}
+}
+
+func TestGoTableRegistryP2PRoutingAndErrors(t *testing.T) {
+	bus := ":1.204"
+	addr := "unix:path=/tmp/cthulhu-table-p2p.sock"
+	tableID := NewObjectID(bus, "/org/a11y/atspi/accessible/table")
+	cellID := NewObjectID(bus, "/org/a11y/atspi/accessible/cell")
+	rowHdrPath := dbus.ObjectPath("/org/a11y/atspi/accessible/rhdr")
+	colHdrPath := dbus.ObjectPath("/org/a11y/atspi/accessible/chdr")
+	var failErr error
+	var tableCellUnsupported bool
+	var mu sync.Mutex
+
+	h := newP2PTestHarness(t, bus, addr, func(_ context.Context, call DBusCall) ([]any, error) {
+		mu.Lock()
+		e := failErr
+		noCell := tableCellUnsupported
+		mu.Unlock()
+		if e != nil {
+			return nil, e
+		}
+		switch call.Path {
+		case dbus.ObjectPath(tableID.Path):
+			switch call.Method {
+			case dbusPropertiesGetMethod:
+				switch call.Args[1] {
+				case "NRows":
+					return []any{dbus.MakeVariant(int32(4))}, nil
+				case "NColumns":
+					return []any{dbus.MakeVariant(int32(2))}, nil
+				}
+			case ATSPIAccessibleGetRole:
+				return []any{ATSPIRoleTable}, nil
+			case ATSPITableGetSelectedRows:
+				return []any{[]int32{1}}, nil
+			case ATSPITableGetSelectedColumns:
+				return []any{[]int32{0}}, nil
+			case ATSPITableGetAccessibleAt:
+				return []any{[]any{bus, dbus.ObjectPath(cellID.Path)}}, nil
+			case ATSPITableGetRowExtentAt:
+				return []any{int32(2)}, nil
+			case ATSPITableGetColumnExtentAt:
+				return []any{int32(1)}, nil
+			case ATSPITableGetRowHeader:
+				return []any{[]any{bus, rowHdrPath}}, nil
+			case ATSPITableGetColumnHeader:
+				return []any{[]any{bus, colHdrPath}}, nil
+			case ATSPITableIsRowSelected:
+				return []any{true}, nil
+			case ATSPITableIsColumnSelected:
+				return []any{false}, nil
+			}
+		case dbus.ObjectPath(cellID.Path):
+			if call.Method == atspiTableCellRowColSpanMeth {
+				if noCell {
+					return nil, dbus.Error{Name: "org.freedesktop.DBus.Error.UnknownInterface"}
+				}
+				return []any{true, int32(1), int32(0), int32(2), int32(1)}, nil
+			}
+		case rowHdrPath:
+			if call.Method == dbusPropertiesGetMethod && call.Args[1] == "Name" {
+				return []any{dbus.MakeVariant("Row 1")}, nil
+			}
+		case colHdrPath:
+			if call.Method == dbusPropertiesGetMethod && call.Args[1] == "Name" {
+				return []any{dbus.MakeVariant("Col 0")}, nil
+			}
+		}
+		return nil, dbus.Error{Name: "org.freedesktop.DBus.Error.UnknownMethod"}
+	})
+
+	fallbackCaller := &fakeControlsCaller{
+		handler: func(_ context.Context, call DBusCall) ([]any, error) {
+			t.Fatalf("fallback Caller must not be used when Registry is set (saw %s)", call.Method)
+			return nil, nil
+		},
+	}
+	client := NewGoTableClientWithRegistry(h.registry)
+	client.Caller = fallbackCaller
+	ctx := context.Background()
+
+	summary, err := client.ReadTableSummary(ctx, tableID)
+	if err != nil || !reflect.DeepEqual(summary, GoTableSummary{Rows: 4, Columns: 2, SelectedRows: []int{1}, SelectedColumns: []int{0}}) {
+		t.Fatalf("ReadTableSummary via P2P = (%+v, %v)", summary, err)
+	}
+	gotCell, err := client.GetCellAt(ctx, tableID, 1, 0)
+	if err != nil || gotCell != cellID {
+		t.Fatalf("GetCellAt via P2P = (%+v, %v)", gotCell, err)
+	}
+	info, err := client.ReadCellInfo(ctx, tableID, cellID, 1, 0)
+	if err != nil || info != (GoTableCellInfo{Row: 1, Column: 0, RowSpan: 2, ColumnSpan: 1, RowHeader: "Row 1", ColumnHeader: "Col 0"}) {
+		t.Fatalf("ReadCellInfo via P2P = (%+v, %v)", info, err)
+	}
+	if sel, err := client.IsRowSelected(ctx, tableID, 1); err != nil || !sel {
+		t.Fatalf("IsRowSelected via P2P = (%v, %v)", sel, err)
+	}
+	if sel, err := client.IsColumnSelected(ctx, tableID, 0); err != nil || sel {
+		t.Fatalf("IsColumnSelected via P2P = (%v, %v)", sel, err)
+	}
+	if h.dials.Load() != 1 || h.totalCalls(fallbackCaller) != 0 {
+		t.Fatalf("expected 1 P2P dial and 0 fallback calls, got dials=%d fallback=%d", h.dials.Load(), h.totalCalls(fallbackCaller))
+	}
+
+	// TableCell unsupported error falls back to Table extents and caches capability.
+	mu.Lock()
+	tableCellUnsupported = true
+	mu.Unlock()
+	fallbackInfo, err := client.ReadCellInfo(ctx, tableID, cellID, 1, 0)
+	if err != nil || fallbackInfo.RowSpan != 2 || fallbackInfo.ColumnSpan != 1 {
+		t.Fatalf("ReadCellInfo fallback via P2P = (%+v, %v)", fallbackInfo, err)
+	}
+	if capState := h.registry.InterfaceCapability(bus, ATSPITableCellIface); capState != InterfaceCapabilityUnsupported {
+		t.Fatalf("cached TableCell capability = %v, want unsupported", capState)
+	}
+
+	// ServiceUnknown invalidates provider, closes P2P route, and bumps generation.
+	gen1, _ := h.registry.Generation(bus)
+	mu.Lock()
+	failErr = dbus.Error{Name: "org.freedesktop.DBus.Error.ServiceUnknown"}
+	mu.Unlock()
+	if _, err := client.GetCellAt(ctx, tableID, 0, 0); !errors.Is(err, ErrDBusServiceGone) {
+		t.Fatalf("ServiceUnknown err = %v, want ErrDBusServiceGone", err)
+	}
+	if gen2, _ := h.registry.Generation(bus); gen2 <= gen1 {
+		t.Fatalf("generation = %d, want > %d", gen2, gen1)
+	}
+	if h.closes.Load() != 1 {
+		t.Fatalf("P2P route closes = %d, want 1", h.closes.Load())
+	}
+
+	// Hung cooldown returns ErrProviderHung.
+	h.registry.MarkProviderHung(bus, h.nowTime)
+	if _, err := client.IsRowSelected(ctx, tableID, 0); !errors.Is(err, ErrProviderHung) {
+		t.Fatalf("hung err = %v, want ErrProviderHung", err)
+	}
 }

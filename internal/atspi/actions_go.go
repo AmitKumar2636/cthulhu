@@ -48,9 +48,10 @@ type GoActionInfo struct {
 	KeyBinding  string
 }
 
-// GoActionClient performs pure-Go org.a11y.atspi.Action operations over a
-// DBusCaller.
+// GoActionClient performs pure-Go org.a11y.atspi.Action operations backed by
+// a *ProviderRegistry or a direct DBusCaller.
 type GoActionClient struct {
+	Registry    *ProviderRegistry
 	Caller      DBusCaller
 	CallTimeout time.Duration
 	MaxActions  int
@@ -60,6 +61,17 @@ type GoActionClient struct {
 func NewGoActionClient(caller DBusCaller) *GoActionClient {
 	return &GoActionClient{
 		Caller:      caller,
+		CallTimeout: DefaultDBusCallTimeout,
+		MaxActions:  defaultMaxGoActions,
+	}
+}
+
+// NewGoActionClientWithRegistry constructs a GoActionClient routing calls
+// through registry so P2P transports, capability caching, hung cooldowns, and
+// generation tracking apply.
+func NewGoActionClientWithRegistry(registry *ProviderRegistry) *GoActionClient {
+	return &GoActionClient{
+		Registry:    registry,
 		CallTimeout: DefaultDBusCallTimeout,
 		MaxActions:  defaultMaxGoActions,
 	}
@@ -79,6 +91,13 @@ func (c *GoActionClient) maxActions() int {
 	return c.MaxActions
 }
 
+func (c *GoActionClient) call(ctx context.Context, call DBusCall) ([]any, error) {
+	if c == nil {
+		return nil, errors.New("AT-SPI Go action client is nil")
+	}
+	return callProviderOrCaller(ctx, c.Registry, c.Caller, c.timeout(), call)
+}
+
 // ListActions queries org.a11y.atspi.Action metadata for id, capping the
 // number of inspected actions to MaxActions and sanitizing all returned text.
 func (c *GoActionClient) ListActions(ctx context.Context, id ObjectID) ([]GoActionInfo, error) {
@@ -92,7 +111,7 @@ func (c *GoActionClient) ListActions(ctx context.Context, id ObjectID) ([]GoActi
 		ctx = context.Background()
 	}
 	path := dbus.ObjectPath(id.Path)
-	countValues, err := callWithTimeout(ctx, c.Caller, c.timeout(), DBusCall{
+	countValues, err := c.call(ctx, DBusCall{
 		BusName: id.BusName,
 		Path:    path,
 		Method:  dbusPropertiesGetMethod,
@@ -117,7 +136,7 @@ func (c *GoActionClient) ListActions(ctx context.Context, id ObjectID) ([]GoActi
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		nameValues, err := callWithTimeout(ctx, c.Caller, c.timeout(), DBusCall{
+		nameValues, err := c.call(ctx, DBusCall{
 			BusName: id.BusName,
 			Path:    path,
 			Method:  atspiActionGetNameMethod,
@@ -147,7 +166,7 @@ func (c *GoActionClient) ListActions(ctx context.Context, id ObjectID) ([]GoActi
 }
 
 func (c *GoActionClient) optionalActionString(ctx context.Context, busName string, path dbus.ObjectPath, method string, index int32) string {
-	values, err := callWithTimeout(ctx, c.Caller, c.timeout(), DBusCall{
+	values, err := c.call(ctx, DBusCall{
 		BusName: busName,
 		Path:    path,
 		Method:  method,
@@ -177,7 +196,7 @@ func (c *GoActionClient) DoAction(ctx context.Context, id ObjectID, index int) e
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	values, err := callWithTimeout(ctx, c.Caller, c.timeout(), DBusCall{
+	values, err := c.call(ctx, DBusCall{
 		BusName: id.BusName,
 		Path:    dbus.ObjectPath(id.Path),
 		Method:  atspiActionDoActionMethod,
@@ -274,7 +293,7 @@ func (c *GoActionClient) DoPreferredAction(ctx context.Context, id ObjectID, sna
 // exposing clickAncestor permits activating doDefault.
 func (c *GoActionClient) anchorHasClickLabel(ctx context.Context, id ObjectID) (bool, error) {
 	path := dbus.ObjectPath(id.Path)
-	countValues, err := callWithTimeout(ctx, c.Caller, c.timeout(), DBusCall{
+	countValues, err := c.call(ctx, DBusCall{
 		BusName: id.BusName,
 		Path:    path,
 		Method:  dbusPropertiesGetMethod,
@@ -299,7 +318,7 @@ func (c *GoActionClient) anchorHasClickLabel(ctx context.Context, id ObjectID) (
 		if err := ctx.Err(); err != nil {
 			return false, err
 		}
-		childValues, err := callWithTimeout(ctx, c.Caller, c.timeout(), DBusCall{
+		childValues, err := c.call(ctx, DBusCall{
 			BusName: id.BusName,
 			Path:    path,
 			Method:  ATSPIAccessibleGetChildAtIndex,
@@ -320,7 +339,7 @@ func (c *GoActionClient) anchorHasClickLabel(ctx context.Context, id ObjectID) (
 			return false, err
 		}
 		childPath := dbus.ObjectPath(childID.Path)
-		roleValues, err := callWithTimeout(ctx, c.Caller, c.timeout(), DBusCall{
+		roleValues, err := c.call(ctx, DBusCall{
 			BusName: childID.BusName,
 			Path:    childPath,
 			Method:  ATSPIAccessibleGetRole,
@@ -332,7 +351,7 @@ func (c *GoActionClient) anchorHasClickLabel(ctx context.Context, id ObjectID) (
 		if !ok || (roleCode != ATSPIRoleStatic && roleCode != ATSPIRoleText) {
 			continue
 		}
-		stateValues, err := callWithTimeout(ctx, c.Caller, c.timeout(), DBusCall{
+		stateValues, err := c.call(ctx, DBusCall{
 			BusName: childID.BusName,
 			Path:    childPath,
 			Method:  ATSPIAccessibleGetState,
@@ -344,7 +363,7 @@ func (c *GoActionClient) anchorHasClickLabel(ctx context.Context, id ObjectID) (
 		if err != nil || states.Has(ATSPIStateFocusable) || states.Has(ATSPIStateEditable) {
 			continue
 		}
-		actCountValues, err := callWithTimeout(ctx, c.Caller, c.timeout(), DBusCall{
+		actCountValues, err := c.call(ctx, DBusCall{
 			BusName: childID.BusName,
 			Path:    childPath,
 			Method:  dbusPropertiesGetMethod,
@@ -362,7 +381,7 @@ func (c *GoActionClient) anchorHasClickLabel(ctx context.Context, id ObjectID) (
 			n = maxSnapshotChildActionInspect
 		}
 		for a := 0; a < n; a++ {
-			nameValues, err := callWithTimeout(ctx, c.Caller, c.timeout(), DBusCall{
+			nameValues, err := c.call(ctx, DBusCall{
 				BusName: childID.BusName,
 				Path:    childPath,
 				Method:  atspiActionGetNameMethod,
@@ -383,9 +402,10 @@ func (c *GoActionClient) anchorHasClickLabel(ctx context.Context, id ObjectID) (
 	return false, nil
 }
 
-// GoSelectionClient performs pure-Go org.a11y.atspi.Selection operations over
-// a DBusCaller.
+// GoSelectionClient performs pure-Go org.a11y.atspi.Selection operations
+// backed by a *ProviderRegistry or a direct DBusCaller.
 type GoSelectionClient struct {
+	Registry    *ProviderRegistry
 	Caller      DBusCaller
 	CallTimeout time.Duration
 }
@@ -398,11 +418,28 @@ func NewGoSelectionClient(caller DBusCaller) *GoSelectionClient {
 	}
 }
 
+// NewGoSelectionClientWithRegistry constructs a GoSelectionClient routing calls
+// through registry so P2P transports, capability caching, hung cooldowns, and
+// generation tracking apply.
+func NewGoSelectionClientWithRegistry(registry *ProviderRegistry) *GoSelectionClient {
+	return &GoSelectionClient{
+		Registry:    registry,
+		CallTimeout: DefaultDBusCallTimeout,
+	}
+}
+
 func (c *GoSelectionClient) timeout() time.Duration {
 	if c == nil || c.CallTimeout <= 0 {
 		return DefaultDBusCallTimeout
 	}
 	return c.CallTimeout
+}
+
+func (c *GoSelectionClient) call(ctx context.Context, call DBusCall) ([]any, error) {
+	if c == nil {
+		return nil, errors.New("AT-SPI Go selection client is nil")
+	}
+	return callProviderOrCaller(ctx, c.Registry, c.Caller, c.timeout(), call)
 }
 
 // GetNSelectedChildren returns Selection.NSelectedChildren for id.
@@ -416,7 +453,7 @@ func (c *GoSelectionClient) GetNSelectedChildren(ctx context.Context, id ObjectI
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	values, err := callWithTimeout(ctx, c.Caller, c.timeout(), DBusCall{
+	values, err := c.call(ctx, DBusCall{
 		BusName: id.BusName,
 		Path:    dbus.ObjectPath(id.Path),
 		Method:  dbusPropertiesGetMethod,
@@ -449,7 +486,7 @@ func (c *GoSelectionClient) GetSelectedChild(ctx context.Context, id ObjectID, s
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	values, err := callWithTimeout(ctx, c.Caller, c.timeout(), DBusCall{
+	values, err := c.call(ctx, DBusCall{
 		BusName: id.BusName,
 		Path:    dbus.ObjectPath(id.Path),
 		Method:  atspiSelectionGetSelectedChild,
@@ -489,7 +526,7 @@ func (c *GoSelectionClient) callChildBool(ctx context.Context, id ObjectID, meth
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	values, err := callWithTimeout(ctx, c.Caller, c.timeout(), DBusCall{
+	values, err := c.call(ctx, DBusCall{
 		BusName: id.BusName,
 		Path:    dbus.ObjectPath(id.Path),
 		Method:  method,
@@ -511,8 +548,10 @@ type GoValueInfo struct {
 	HasIncrement bool
 }
 
-// GoValueClient reads org.a11y.atspi.Value properties over a DBusCaller.
+// GoValueClient reads org.a11y.atspi.Value properties backed by a
+// *ProviderRegistry or a direct DBusCaller.
 type GoValueClient struct {
+	Registry    *ProviderRegistry
 	Caller      DBusCaller
 	CallTimeout time.Duration
 }
@@ -525,11 +564,28 @@ func NewGoValueClient(caller DBusCaller) *GoValueClient {
 	}
 }
 
+// NewGoValueClientWithRegistry constructs a GoValueClient routing calls
+// through registry so P2P transports, capability caching, hung cooldowns, and
+// generation tracking apply.
+func NewGoValueClientWithRegistry(registry *ProviderRegistry) *GoValueClient {
+	return &GoValueClient{
+		Registry:    registry,
+		CallTimeout: DefaultDBusCallTimeout,
+	}
+}
+
 func (c *GoValueClient) timeout() time.Duration {
 	if c == nil || c.CallTimeout <= 0 {
 		return DefaultDBusCallTimeout
 	}
 	return c.CallTimeout
+}
+
+func (c *GoValueClient) call(ctx context.Context, call DBusCall) ([]any, error) {
+	if c == nil {
+		return nil, errors.New("AT-SPI Go value client is nil")
+	}
+	return callProviderOrCaller(ctx, c.Registry, c.Caller, c.timeout(), call)
 }
 
 // ReadValue reads CurrentValue, MinimumValue, MaximumValue, and optionally
@@ -562,7 +618,7 @@ func (c *GoValueClient) ReadValue(ctx context.Context, id ObjectID) (GoValueInfo
 		Min:     minVal,
 		Max:     maxVal,
 	}
-	incValues, err := callWithTimeout(ctx, c.Caller, c.timeout(), DBusCall{
+	incValues, err := c.call(ctx, DBusCall{
 		BusName: id.BusName,
 		Path:    path,
 		Method:  dbusPropertiesGetMethod,
@@ -585,7 +641,7 @@ func (c *GoValueClient) ReadValue(ctx context.Context, id ObjectID) (GoValueInfo
 }
 
 func (c *GoValueClient) readRequiredFloat(ctx context.Context, busName string, path dbus.ObjectPath, prop string) (float64, error) {
-	values, err := callWithTimeout(ctx, c.Caller, c.timeout(), DBusCall{
+	values, err := c.call(ctx, DBusCall{
 		BusName: busName,
 		Path:    path,
 		Method:  dbusPropertiesGetMethod,
@@ -624,6 +680,35 @@ func NormalizeMenuRadioState(snap Snapshot) Snapshot {
 		snap.Checkable = true
 	}
 	return snap
+}
+
+func callProviderOrCaller(ctx context.Context, registry *ProviderRegistry, caller DBusCaller, timeout time.Duration, call DBusCall) ([]any, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, WrapDBusError(err)
+	}
+	if timeout <= 0 {
+		timeout = DefaultDBusCallTimeout
+	}
+	if registry != nil {
+		values, _, err := registry.CallProvider(ctx, call.BusName, call, timeout)
+		if err != nil {
+			if ctx.Err() != nil {
+				return nil, WrapDBusError(ctx.Err())
+			}
+			return nil, WrapDBusError(err)
+		}
+		if ctx.Err() != nil {
+			return nil, WrapDBusError(ctx.Err())
+		}
+		return values, nil
+	}
+	if caller == nil {
+		return nil, errors.New("AT-SPI D-Bus registry and caller are nil")
+	}
+	return callWithTimeout(ctx, caller, timeout, call)
 }
 
 func callWithTimeout(ctx context.Context, caller DBusCaller, timeout time.Duration, call DBusCall) ([]any, error) {

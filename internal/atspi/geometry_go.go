@@ -31,8 +31,10 @@ const (
 )
 
 // GoGeometryClient queries AT-SPI2 Component geometry and hit-testing over a
-// DBusCaller with optional per-call timeouts.
+// ProviderRegistry (preferred when non-nil) or a direct DBusCaller with
+// optional per-call timeouts.
 type GoGeometryClient struct {
+	Registry    *ProviderRegistry
 	Caller      DBusCaller
 	CallTimeout time.Duration
 }
@@ -46,6 +48,19 @@ func NewGoGeometryClient(caller DBusCaller) *GoGeometryClient {
 	}
 }
 
+// NewGoGeometryClientWithRegistry creates a GoGeometryClient routing calls
+// through registry with DefaultDBusCallTimeout.
+func NewGoGeometryClientWithRegistry(registry *ProviderRegistry) *GoGeometryClient {
+	return &GoGeometryClient{
+		Registry:    registry,
+		CallTimeout: DefaultDBusCallTimeout,
+	}
+}
+
+func (c *GoGeometryClient) hasBackend() bool {
+	return c != nil && (c.Registry != nil || c.Caller != nil)
+}
+
 func (c *GoGeometryClient) timeoutValue() time.Duration {
 	if c != nil && c.CallTimeout > 0 {
 		return c.CallTimeout
@@ -53,10 +68,7 @@ func (c *GoGeometryClient) timeoutValue() time.Duration {
 	return DefaultDBusCallTimeout
 }
 
-func (c *GoGeometryClient) call(ctx context.Context, id ObjectID, method string, args ...any) ([]any, error) {
-	if c == nil || c.Caller == nil {
-		return nil, errors.New("AT-SPI geometry D-Bus caller is nil")
-	}
+func callWithRegistryOrCaller(ctx context.Context, registry *ProviderRegistry, caller DBusCaller, id ObjectID, timeout time.Duration, method string, args ...any) ([]any, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -66,21 +78,49 @@ func (c *GoGeometryClient) call(ctx context.Context, id ObjectID, method string,
 	if !id.Valid() {
 		return nil, fmt.Errorf("invalid AT-SPI object ID (%q, %q)", id.BusName, id.Path)
 	}
-	callCtx, cancel := context.WithTimeout(ctx, c.timeoutValue())
-	defer cancel()
-	values, err := c.Caller.Call(callCtx, DBusCall{
+	req := DBusCall{
 		BusName: id.BusName,
 		Path:    dbus.ObjectPath(id.Path),
 		Method:  method,
 		Args:    args,
-	})
+	}
+	if registry != nil {
+		values, _, err := registry.CallProvider(ctx, id.BusName, req, timeout)
+		if err != nil {
+			if ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
+			return nil, WrapDBusError(err)
+		}
+		return values, nil
+	}
+	if caller == nil {
+		return nil, errors.New("AT-SPI D-Bus caller is nil")
+	}
+	callCtx, cancel := context.WithTimeout(ctx, timeout)
+	values, err := caller.Call(callCtx, req)
+	callErr := callCtx.Err()
+	cancel()
 	if err != nil {
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
 		}
+		if callErr != nil && !errors.Is(err, callErr) && ClassifyDBusError(err) == DBusErrorOther {
+			return nil, WrapDBusError(errors.Join(ErrDBusUnanswered, err, callErr))
+		}
 		return nil, WrapDBusError(err)
 	}
+	if ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
 	return values, nil
+}
+
+func (c *GoGeometryClient) call(ctx context.Context, id ObjectID, method string, args ...any) ([]any, error) {
+	if !c.hasBackend() {
+		return nil, errors.New("AT-SPI geometry D-Bus caller is nil")
+	}
+	return callWithRegistryOrCaller(ctx, c.Registry, c.Caller, id, c.timeoutValue(), method, args...)
 }
 
 // GetExtents queries Component.GetExtents and decodes the (iiii) rectangle.
@@ -144,7 +184,7 @@ func (c *GoGeometryClient) GetAccessibleAtPoint(ctx context.Context, id ObjectID
 // cycles, null results, and unsupported child Component interfaces terminate
 // cleanly and return the deepest reached ObjectID.
 func (c *GoGeometryClient) HitTestDeepest(ctx context.Context, root ObjectID, x, y int32, coordType uint32, maxDepth int) (ObjectID, error) {
-	if c == nil || c.Caller == nil {
+	if !c.hasBackend() {
 		return ObjectID{}, errors.New("AT-SPI geometry D-Bus caller is nil")
 	}
 	if ctx == nil {
@@ -190,7 +230,7 @@ func (c *GoGeometryClient) HitTestDeepest(ctx context.Context, root ObjectID, x,
 // physical X11 root coordinates via ocrScreenBounds (which uses
 // ocrWindowMatches/scaledWindowMatches).
 func (c *GoGeometryClient) ResolveOCRGeometry(ctx context.Context, target, window ObjectID, client xorg.Foreground) (OCRGeometry, error) {
-	if c == nil || c.Caller == nil {
+	if !c.hasBackend() {
 		return OCRGeometry{}, errors.New("AT-SPI geometry D-Bus caller is nil")
 	}
 	if ctx == nil {
@@ -246,9 +286,12 @@ type GoWindowEntry struct {
 	Visible   bool
 }
 
-// GoWindowSwitcher enumerates top-level accessible windows over a DBusCaller
-// and skips hung or unavailable applications instead of aborting the scan.
+// GoWindowSwitcher enumerates top-level accessible windows over a
+// ProviderRegistry (preferred for per-app queries when non-nil) or a direct
+// DBusCaller and skips hung or unavailable applications instead of aborting
+// the scan.
 type GoWindowSwitcher struct {
+	Registry    *ProviderRegistry
 	Caller      DBusCaller
 	CallTimeout time.Duration
 }
@@ -262,6 +305,36 @@ func NewGoWindowSwitcher(caller DBusCaller) *GoWindowSwitcher {
 	}
 }
 
+// NewGoWindowSwitcherWithRegistry creates a GoWindowSwitcher routing per-app
+// window queries through registry (and desktop root enumeration through the
+// registry's shared caller unless Caller is set) with DefaultDBusCallTimeout.
+func NewGoWindowSwitcherWithRegistry(registry *ProviderRegistry) *GoWindowSwitcher {
+	return &GoWindowSwitcher{
+		Registry:    registry,
+		CallTimeout: DefaultDBusCallTimeout,
+	}
+}
+
+func (s *GoWindowSwitcher) hasBackend() bool {
+	return s != nil && (s.Registry != nil || s.Caller != nil)
+}
+
+func (s *GoWindowSwitcher) desktopCaller() DBusCaller {
+	if s == nil {
+		return nil
+	}
+	if s.Caller != nil {
+		return s.Caller
+	}
+	if s.Registry != nil {
+		s.Registry.mu.Lock()
+		shared := s.Registry.shared
+		s.Registry.mu.Unlock()
+		return shared
+	}
+	return nil
+}
+
 func (s *GoWindowSwitcher) timeoutValue() time.Duration {
 	if s != nil && s.CallTimeout > 0 {
 		return s.CallTimeout
@@ -270,37 +343,27 @@ func (s *GoWindowSwitcher) timeoutValue() time.Duration {
 }
 
 func (s *GoWindowSwitcher) call(ctx context.Context, id ObjectID, method string, args ...any) ([]any, error) {
-	if s == nil || s.Caller == nil {
+	if !s.hasBackend() {
 		return nil, errors.New("AT-SPI window switcher D-Bus caller is nil")
 	}
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-	if !id.Valid() {
-		return nil, fmt.Errorf("invalid AT-SPI object ID (%q, %q)", id.BusName, id.Path)
-	}
-	callCtx, cancel := context.WithTimeout(ctx, s.timeoutValue())
-	defer cancel()
-	values, err := s.Caller.Call(callCtx, DBusCall{
-		BusName: id.BusName,
-		Path:    dbus.ObjectPath(id.Path),
-		Method:  method,
-		Args:    args,
-	})
-	if err != nil {
-		if ctx.Err() != nil {
-			return nil, ctx.Err()
-		}
-		return nil, WrapDBusError(err)
-	}
-	return values, nil
+	return callWithRegistryOrCaller(ctx, s.Registry, s.Caller, id, s.timeoutValue(), method, args...)
 }
 
 func (s *GoWindowSwitcher) getChildren(ctx context.Context, id ObjectID) ([]ObjectID, error) {
 	values, err := s.call(ctx, id, ATSPIAccessibleGetChildren)
+	return decodeChildObjectIDs(values, err)
+}
+
+func (s *GoWindowSwitcher) getDesktopChildren(ctx context.Context, desktopID ObjectID) ([]ObjectID, error) {
+	caller := s.desktopCaller()
+	if caller == nil {
+		return nil, errors.New("AT-SPI window switcher D-Bus caller is nil")
+	}
+	values, err := callWithRegistryOrCaller(ctx, nil, caller, desktopID, s.timeoutValue(), ATSPIAccessibleGetChildren)
+	return decodeChildObjectIDs(values, err)
+}
+
+func decodeChildObjectIDs(values []any, err error) ([]ObjectID, error) {
 	if err != nil {
 		return nil, err
 	}
@@ -335,7 +398,7 @@ func isWindowRoleCode(role uint32) bool {
 // otherwise unavailable applications and windows are skipped so one broken
 // provider never aborts the entire listing.
 func (s *GoWindowSwitcher) ListTopLevelWindows(ctx context.Context, desktopID ObjectID, maxApps, maxWindows int) ([]GoWindowEntry, error) {
-	if s == nil || s.Caller == nil {
+	if !s.hasBackend() {
 		return nil, errors.New("AT-SPI window switcher D-Bus caller is nil")
 	}
 	if ctx == nil {
@@ -354,7 +417,7 @@ func (s *GoWindowSwitcher) ListTopLevelWindows(ctx context.Context, desktopID Ob
 		maxWindows = DefaultMaxSwitcherWindows
 	}
 
-	apps, err := s.getChildren(ctx, desktopID)
+	apps, err := s.getDesktopChildren(ctx, desktopID)
 	if err != nil {
 		return nil, err
 	}
@@ -362,7 +425,7 @@ func (s *GoWindowSwitcher) ListTopLevelWindows(ctx context.Context, desktopID Ob
 		apps = apps[:maxApps]
 	}
 
-	geom := &GoGeometryClient{Caller: s.Caller, CallTimeout: s.timeoutValue()}
+	geom := &GoGeometryClient{Registry: s.Registry, Caller: s.Caller, CallTimeout: s.timeoutValue()}
 	windows := make([]GoWindowEntry, 0)
 	for _, appID := range apps {
 		if err := ctx.Err(); err != nil {
@@ -389,6 +452,9 @@ func (s *GoWindowSwitcher) ListTopLevelWindows(ctx context.Context, desktopID Ob
 			if err != nil {
 				if ctx.Err() != nil {
 					return windows, ctx.Err()
+				}
+				if errors.Is(err, ErrProviderHung) {
+					break
 				}
 				continue
 			}

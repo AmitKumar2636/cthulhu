@@ -36,8 +36,9 @@ type GoTableCellInfo struct {
 }
 
 // GoTableClient performs pure-Go org.a11y.atspi.Table and TableCell queries
-// over a DBusCaller.
+// backed by a *ProviderRegistry or a direct DBusCaller.
 type GoTableClient struct {
+	Registry    *ProviderRegistry
 	Caller      DBusCaller
 	CallTimeout time.Duration
 }
@@ -50,11 +51,28 @@ func NewGoTableClient(caller DBusCaller) *GoTableClient {
 	}
 }
 
+// NewGoTableClientWithRegistry constructs a GoTableClient routing calls
+// through registry so P2P transports, capability caching, hung cooldowns, and
+// generation tracking apply.
+func NewGoTableClientWithRegistry(registry *ProviderRegistry) *GoTableClient {
+	return &GoTableClient{
+		Registry:    registry,
+		CallTimeout: DefaultDBusCallTimeout,
+	}
+}
+
 func (c *GoTableClient) timeout() time.Duration {
 	if c == nil || c.CallTimeout <= 0 {
 		return DefaultDBusCallTimeout
 	}
 	return c.CallTimeout
+}
+
+func (c *GoTableClient) call(ctx context.Context, call DBusCall) ([]any, error) {
+	if c == nil {
+		return nil, errors.New("AT-SPI Go table client is nil")
+	}
+	return callProviderOrCaller(ctx, c.Registry, c.Caller, c.timeout(), call)
 }
 
 // ReadTableSummary reads NRows, NColumns, SelectedRows, and SelectedColumns
@@ -87,7 +105,7 @@ func (c *GoTableClient) ReadTableSummary(ctx context.Context, id ObjectID) (GoTa
 	// Regardless of role, Table.GetSelectedRows is the authoritative row
 	// selection source and avoids enumerating potentially huge cell grids.
 	gtkTreeView := false
-	if roleValues, roleErr := callWithTimeout(ctx, c.Caller, c.timeout(), DBusCall{
+	if roleValues, roleErr := c.call(ctx, DBusCall{
 		BusName: id.BusName,
 		Path:    path,
 		Method:  ATSPIAccessibleGetRole,
@@ -123,7 +141,7 @@ func (c *GoTableClient) ReadTableSummary(ctx context.Context, id ObjectID) (GoTa
 }
 
 func (c *GoTableClient) readTableDim(ctx context.Context, busName string, path dbus.ObjectPath, prop string) (int, error) {
-	values, err := callWithTimeout(ctx, c.Caller, c.timeout(), DBusCall{
+	values, err := c.call(ctx, DBusCall{
 		BusName: busName,
 		Path:    path,
 		Method:  dbusPropertiesGetMethod,
@@ -143,7 +161,7 @@ func (c *GoTableClient) readTableDim(ctx context.Context, busName string, path d
 }
 
 func (c *GoTableClient) readSelectedIndices(ctx context.Context, busName string, path dbus.ObjectPath, method, label string, limit int) ([]int, error) {
-	values, err := callWithTimeout(ctx, c.Caller, c.timeout(), DBusCall{
+	values, err := c.call(ctx, DBusCall{
 		BusName: busName,
 		Path:    path,
 		Method:  method,
@@ -204,7 +222,7 @@ func (c *GoTableClient) GetCellAt(ctx context.Context, id ObjectID, row, col int
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	values, err := callWithTimeout(ctx, c.Caller, c.timeout(), DBusCall{
+	values, err := c.call(ctx, DBusCall{
 		BusName: id.BusName,
 		Path:    dbus.ObjectPath(id.Path),
 		Method:  ATSPITableGetAccessibleAt,
@@ -244,7 +262,7 @@ func (c *GoTableClient) ReadCellInfo(ctx context.Context, tableID, cellID Object
 	}
 	spanResolved := false
 	if cellID.Valid() {
-		spanValues, err := callWithTimeout(ctx, c.Caller, c.timeout(), DBusCall{
+		spanValues, err := c.call(ctx, DBusCall{
 			BusName: cellID.BusName,
 			Path:    dbus.ObjectPath(cellID.Path),
 			Method:  atspiTableCellRowColSpanMeth,
@@ -297,7 +315,7 @@ func (c *GoTableClient) ReadCellInfo(ctx context.Context, tableID, cellID Object
 }
 
 func (c *GoTableClient) readExtent(ctx context.Context, busName string, path dbus.ObjectPath, method string, row, col int) (int, error) {
-	values, err := callWithTimeout(ctx, c.Caller, c.timeout(), DBusCall{
+	values, err := c.call(ctx, DBusCall{
 		BusName: busName,
 		Path:    path,
 		Method:  method,
@@ -324,7 +342,7 @@ func (c *GoTableClient) readExtent(ctx context.Context, busName string, path dbu
 }
 
 func (c *GoTableClient) readHeaderName(ctx context.Context, busName string, path dbus.ObjectPath, method, label string, index int) (string, error) {
-	values, err := callWithTimeout(ctx, c.Caller, c.timeout(), DBusCall{
+	values, err := c.call(ctx, DBusCall{
 		BusName: busName,
 		Path:    path,
 		Method:  method,
@@ -344,7 +362,7 @@ func (c *GoTableClient) readHeaderName(ctx context.Context, busName string, path
 		}
 		return "", err
 	}
-	nameValues, err := callWithTimeout(ctx, c.Caller, c.timeout(), DBusCall{
+	nameValues, err := c.call(ctx, DBusCall{
 		BusName: headerID.BusName,
 		Path:    dbus.ObjectPath(headerID.Path),
 		Method:  dbusPropertiesGetMethod,
@@ -387,7 +405,7 @@ func (c *GoTableClient) callIndexBool(ctx context.Context, id ObjectID, method, 
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	values, err := callWithTimeout(ctx, c.Caller, c.timeout(), DBusCall{
+	values, err := c.call(ctx, DBusCall{
 		BusName: id.BusName,
 		Path:    dbus.ObjectPath(id.Path),
 		Method:  method,

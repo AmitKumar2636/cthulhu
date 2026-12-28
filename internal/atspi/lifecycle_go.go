@@ -209,7 +209,7 @@ func (a *GoAdapter) DocumentOps() *GoDocumentOps {
 	return run.documentOps
 }
 
-// Actions returns the live transport-backed GoActionClient, or nil when stopped.
+// Actions returns the live registry-backed GoActionClient, or nil when stopped.
 func (a *GoAdapter) Actions() *GoActionClient {
 	run := a.currentRun()
 	if run == nil {
@@ -218,7 +218,7 @@ func (a *GoAdapter) Actions() *GoActionClient {
 	return run.actions
 }
 
-// Selections returns the live transport-backed GoSelectionClient, or nil when stopped.
+// Selections returns the live registry-backed GoSelectionClient, or nil when stopped.
 func (a *GoAdapter) Selections() *GoSelectionClient {
 	run := a.currentRun()
 	if run == nil {
@@ -227,7 +227,7 @@ func (a *GoAdapter) Selections() *GoSelectionClient {
 	return run.selections
 }
 
-// Values returns the live transport-backed GoValueClient, or nil when stopped.
+// Values returns the live registry-backed GoValueClient, or nil when stopped.
 func (a *GoAdapter) Values() *GoValueClient {
 	run := a.currentRun()
 	if run == nil {
@@ -236,7 +236,7 @@ func (a *GoAdapter) Values() *GoValueClient {
 	return run.values
 }
 
-// Tables returns the live transport-backed GoTableClient, or nil when stopped.
+// Tables returns the live registry-backed GoTableClient, or nil when stopped.
 func (a *GoAdapter) Tables() *GoTableClient {
 	run := a.currentRun()
 	if run == nil {
@@ -245,7 +245,7 @@ func (a *GoAdapter) Tables() *GoTableClient {
 	return run.tables
 }
 
-// Geometry returns the live transport-backed GoGeometryClient, or nil when stopped.
+// Geometry returns the live registry-backed GoGeometryClient, or nil when stopped.
 func (a *GoAdapter) Geometry() *GoGeometryClient {
 	run := a.currentRun()
 	if run == nil {
@@ -254,7 +254,7 @@ func (a *GoAdapter) Geometry() *GoGeometryClient {
 	return run.geometry
 }
 
-// WindowSwitcher returns the live transport-backed GoWindowSwitcher, or nil when stopped.
+// WindowSwitcher returns the live registry-backed GoWindowSwitcher, or nil when stopped.
 func (a *GoAdapter) WindowSwitcher() *GoWindowSwitcher {
 	run := a.currentRun()
 	if run == nil {
@@ -542,17 +542,17 @@ func (a *GoAdapter) Start(ctx context.Context) error {
 	textClient.CallTimeout = timeout
 	documentOps := NewGoDocumentOps(transport.Shared, registry)
 	documentOps.CallTimeout = timeout
-	actions := NewGoActionClient(transport.Shared)
+	actions := NewGoActionClientWithRegistry(registry)
 	actions.CallTimeout = timeout
-	selections := NewGoSelectionClient(transport.Shared)
+	selections := NewGoSelectionClientWithRegistry(registry)
 	selections.CallTimeout = timeout
-	values := NewGoValueClient(transport.Shared)
+	values := NewGoValueClientWithRegistry(registry)
 	values.CallTimeout = timeout
-	tables := NewGoTableClient(transport.Shared)
+	tables := NewGoTableClientWithRegistry(registry)
 	tables.CallTimeout = timeout
-	geometry := NewGoGeometryClient(transport.Shared)
+	geometry := NewGoGeometryClientWithRegistry(registry)
 	geometry.CallTimeout = timeout
-	windowSwitcher := NewGoWindowSwitcher(transport.Shared)
+	windowSwitcher := NewGoWindowSwitcherWithRegistry(registry)
 	windowSwitcher.CallTimeout = timeout
 
 	docSlots := NewGoDocumentSlots(maxStashedDocuments, func(slot GoDocumentSlot) {
