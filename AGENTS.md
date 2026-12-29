@@ -18,6 +18,23 @@ Cthulhu is a Go Linux screen reader. `cmd/` contains executables; `internal/` ow
 
 Touch screen support lives in `internal/touch` (gesture recognizer), `internal/platform/evdev` (direct touch screen input with `EVIOCGRAB`; needs the `input` group), `internal/platform/xorg/touch*` (window lookup and activation clicks) and `internal/app/touch.go` (service). Read [touch support](docs/touch-support.md) for its design, status, test procedure and running log before changing it, and update that file when touch behavior changes.
 
+### Pure-Go AT-SPI Backend (`go-atspi-backend`)
+
+The pure-Go AT-SPI2 backend lives in `internal/atspi/*_go.go`, `internal/atspi/dbus_*.go`, `internal/atspi/helpers_shared.go`, `internal/atspi/types_shared.go`, and `internal/atspi/adapter_go_ops.go` (selected with `-tags atspi_purego`). Read [go-atspi-findings-and-lessons.md](docs/go-atspi-findings-and-lessons.md) as the single living hub for its document map, wire/runtime bugs, benchmarks, open items, and red-team checklist before changing it, and keep it updated when rules or status change.
+
+### Closed-Loop Adversarial Verification Gate
+
+1. **Before coding a wave:** read the Living Red-Team Checklist in [go-atspi-findings-and-lessons.md](docs/go-atspi-findings-and-lessons.md); check whether target files already exist before writing or overwriting; assign strict disjoint file ownership for parallel agents.
+2. **Before committing a significant wave:** run a read-only **Red-Team Reviewer** checking:
+   - producer↔consumer wiring (`AddMatch` rules and registry subscriptions, not just direct signal injection),
+   - cross-package `internal/app` contracts under non-default state (`Epoch >= 1`, locked screen, nested iframe, slow provider),
+   - fail-closed security on empty/unknown `Role`,
+   - silent errors and permanent latches (`batch(1)` error swallowing, short caller timeouts poisoning cache state),
+   - full `-race` tests plus the affected live regression suite, and
+   - `bash tests/check_purego_gates.sh`.
+3. **Self-improving loop:** whenever a bug, regression, live failure, or external review exposes a new class of miss, add **one rule to the checklist + one regression test** in the same commit that fixes it. Replace stale notes instead of letting docs drift.
+4. **3-bucket reporting:** always separate **Verified** (exact command, build tag, test names, timings), **Failing / regressed**, and **Not tested / gated / unwired**. Never use unbacked shorthand like `"6/6 parity"`.
+
 Reader-independent Go code shared with Fenrir lives in
 `git.stormux.org/storm/screenreader-common`; check it before duplicating pure
 data or behavior. Shared packages own the emoji catalog, internal interaction

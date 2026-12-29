@@ -4,13 +4,75 @@
 > **Range:** `64c9dce2` → `09e2ff55` (13 commits after checkpoint, HEAD `09e2ff55`)  
 > **Purpose:** Single durable knowledge base recording every live AT-SPI2 wire/runtime bug caught beyond unit tests, hard-verified benchmark and binary proofs, workflow failure modes, and a transfer playbook for future Go or Rust + Tokio (`zbus`) AT-SPI2 backends.
 
-## Related Documents
+## Document Map
 
-- [go-atspi-backend.md](file:///home/amitkumar/Projects/cthulhu/docs/go-atspi-backend.md) — Milestone 0 architecture spec, invariants, and recorded decisions
-- [go-atspi-m5-audit.md](file:///home/amitkumar/Projects/cthulhu/docs/go-atspi-m5-audit.md) — External surface cutover audit (136 symbols/methods across 6 caller packages)
-- [go-atspi-cgo-inventory.md](file:///home/amitkumar/Projects/cthulhu/docs/go-atspi-cgo-inventory.md) — CGO/header inventory (`37` `CgoFiles`, `8` `.c`/`.h` files) and `atspi.Version()` contract
-- [go-atspi-upstream-parity.md](file:///home/amitkumar/Projects/cthulhu/docs/go-atspi-upstream-parity.md) — `upstream/master..upstream/testing` 35-commit parity matrix
-- [go-atspi-concurrency-audit.md](file:///home/amitkumar/Projects/cthulhu/docs/go-atspi-concurrency-audit.md) — Concurrency, cancellation, lock-scope, and allocation audit at `35c731f8`
+`CLAUDE.md` intentionally remains a thin `@AGENTS.md` wrapper so `AGENTS.md` stays the single source of truth across all tools (and upstream's tester notes in `CLAUDE.md` stay clean for `upstream/testing` merges).
+
+| Document | Status | Date / Commit | Purpose |
+| --- | --- | --- | --- |
+| [go-atspi-findings-and-lessons.md](file:///home/amitkumar/Projects/cthulhu/docs/go-atspi-findings-and-lessons.md) | **Living hub** | Ongoing (`go-atspi-backend`) | Single active hub: wire/runtime bugs, benchmarks, red-team checklist, shortcomings log, and open items |
+| [go-atspi-backend.md](file:///home/amitkumar/Projects/cthulhu/docs/go-atspi-backend.md) | **Point-in-time snapshot** | 2026-12-28 / `64c9dce2` | Milestone 0 architecture spec, invariants, and recorded decisions |
+| [go-atspi-cgo-inventory.md](file:///home/amitkumar/Projects/cthulhu/docs/go-atspi-cgo-inventory.md) | **Point-in-time snapshot** | 2026-12-28 / `d9b2000c` | CGO/header inventory (`37` `CgoFiles`, `8` `.c`/`.h` files) and `atspi.Version()` contract |
+| [go-atspi-m5-audit.md](file:///home/amitkumar/Projects/cthulhu/docs/go-atspi-m5-audit.md) | **Point-in-time snapshot** | 2026-12-28 / `d9b2000c` | External surface cutover audit (136 symbols/methods across 6 caller packages) |
+| [go-atspi-concurrency-audit.md](file:///home/amitkumar/Projects/cthulhu/docs/go-atspi-concurrency-audit.md) | **Point-in-time snapshot** | 2026-12-29 / `35c731f8` | Concurrency, cancellation, lock-scope, and allocation audit |
+| [go-atspi-upstream-parity.md](file:///home/amitkumar/Projects/cthulhu/docs/go-atspi-upstream-parity.md) | **Point-in-time snapshot** | 2026-12-29 / `35c731f8` | `upstream/master..upstream/testing` 35-commit parity matrix (merge base `ce3e4c7a`) |
+
+---
+
+## Living Red-Team Checklist
+
+Run through this checklist before committing any significant wave on `go-atspi-backend`. When a new class of miss is found, add one rule here and one regression test in the same commit.
+
+### Wiring & Producer↔Consumer
+- [ ] Every D-Bus signal handler has a matching production `AddMatch` rule registered via `RegistryClient.RegisterMatchRule` and removed on `Stop` — never rely only on direct signal injection in tests.
+- [ ] Every `RegisterEventListener` / live event enrichment path is verified against both cache hits and cache misses (including `ActiveDescendantEvent`, `CaretEvent`, `FocusedStateEvent`).
+- [ ] Check `bash tests/check_purego_gates.sh` for zero CGO files under `-tags atspi_purego` and track the `!atspi_purego` gated test count burn-down.
+
+### Cross-Package Contracts
+- [ ] Test `internal/app` contracts under **non-default state**: `Epoch >= 1`, locked screen, nested iframe, and slow provider — not just `Epoch == 0`.
+- [ ] Verify root resolution semantics: `resolveGoDocumentRoot` stops at the registry root and returns the outermost `TopLevel`; `CaptureReviewWindow` scopes to the owning top-level window via `resolveGoWindowRoot` instead of walking the whole app bus.
+- [ ] Verify desktop-root non-settled cache re-query so late-appearing apps (e.g. cold Firefox) are not masked by an early empty snapshot.
+
+### Fail-Closed Security
+- [ ] When `Role == ""` or metadata is unknown/unreadable, **fail closed** (do not expose caret text, value, or Braille context that might belong to a password field).
+- [ ] Sensitive/secure-input signals and `submitCapture` gates drop or suppress output when locked or secure.
+
+### Errors & Permanent Latches
+- [ ] Single-call `batch(1)` paths propagate provider/transport errors identically to multi-call batches — no silent swallowing special cases.
+- [ ] Short caller timeouts (e.g. 250 ms `enrichCtx`) must never poison shared cache warm state (`CacheStateExpired`) or strand concurrent waiters.
+- [ ] `InvalidArgs` fails only that call — never latches an entire D-Bus interface as unsupported; capability caches never poison across provider name-owner generations.
+
+### Live Regression & Evidence
+- [ ] Report results strictly in 3 buckets: **Verified** (exact command, build tag, test names, timings), **Failing / regressed**, and **Not tested / gated / unwired**.
+- [ ] Never use unbacked shorthand like `"6/6 parity"` to imply full desktop parity from a narrow smoke run.
+- [ ] Run `-race` on affected packages plus the relevant live private-Xvfb regression tests before claiming wire or event parity.
+
+### Parallel Agent Hygiene
+- [ ] Check whether target files already exist before writing/overwriting (avoid clobbering shared test helpers).
+- [ ] Assign strict disjoint file ownership per subagent and avoid duplicate helper names.
+- [ ] Remove any stray `*.test` binaries before committing (verified by `tests/check_purego_gates.sh`).
+- [ ] Review author headers on newly added `*_go.go` files so AI/OpenCode-authored files are not misattributed.
+
+---
+
+## Shortcomings → New Rule Log
+
+| Incident / Miss | What Went Wrong | Permanent Rule Added | Regression Test / Check |
+| --- | --- | --- | --- |
+| `feedback.txt` audit | Earlier `"6/6"` smoke pass missed multiple P0/P1 live/security/wiring defects | Mandatory Red-Team Reviewer pass + 3-bucket reporting before claiming parity | `docs/go-atspi-findings-and-lessons.md` Section 6 + 8-test private-Xvfb suite |
+| Missing `AddMatch` rules | `Cache` and `NameOwnerChanged` signals worked only when injected directly, not on a live bus | Every signal handler must register a production `AddMatch` rule via `RegistryClient.RegisterMatchRule` and remove on `Stop` | `internal/atspi/dbus_registry_test.go`, `internal/atspi/lifecycle_go_test.go` |
+| `Epoch == 0` vs `Epoch >= 1` | Tests using default `Epoch == 0` missed foreground stamping and stale-epoch guard bugs | Test cross-package contracts under `Epoch >= 1` (and locked screen, nested iframe, slow provider) | `internal/atspi/event_filter_go_test.go`, `internal/atspi/event_dispatch_go_test.go` |
+| `Role == ""` password leak | Cache-miss `CaretEvent` could expose caret text before `Role` was fetched | Fail closed on empty/unknown `Role`; resolve `FetchNode` metadata first | `internal/atspi/lifecycle_go_test.go` (`ce81c53f`) |
+| 250 ms timeout poisoning `CacheStateExpired` | Short `enrichCtx` timeout canceled `prepareBusCache` and poisoned shared cache warm state | Decouple shared cache warms from short caller timeouts; support `AbandonWait` / `ResetExpired` | `internal/atspi/dbus_cache_test.go` (`ce81c53f`) |
+| `batch(1)` error swallowing | `GoSnapshotFetcher.batch()` special-cased 1-call batches through `CallProvider` and dropped errors | Propagate errors identically for `batch(1)` and multi-call batches | `internal/atspi/snapshot_go_test.go` (`ce81c53f`) |
+| Innermost doc root | `resolveGoDocumentRoot` could return an inner document/iframe instead of the outermost `TopLevel` | Return the outermost `TopLevel` and stop at the registry root without an extra `Name` query | `internal/atspi/lifecycle_go_test.go` (`ce81c53f`) |
+| `CaptureReviewWindow` app-bus walk | `CaptureReviewWindow` risked capturing beyond the owning top-level window | Scope `CaptureReviewWindow` to the owning top-level window via `resolveGoWindowRoot` | `internal/atspi/lifecycle_go_test.go` (`TestGoAdapterCaptureReviewWindow`) |
+| `helpers_shared_test.go` overwrite | Parallel/repeated writes risked clobbering existing test helpers | Always check if target files exist before writing/overwriting; enforce disjoint file ownership | Red-Team / pre-wave checklist rule |
+| `ActiveDescendantEvent` / `TestNativeGUIListTableSpeech` | Direct `FocusedStateEvent` and `ActiveDescendantEvent` lacked table/Braille context | Enrich `ActiveDescendantEvent` table context and `BrailleContext` fallback for direct `FocusedStateEvent` | `TestNativeGUIListTableSpeech`, `internal/atspi/lifecycle_go_test.go` (`b489ecb9`) |
+| Desktop root settled cache / `TestNativeFirefoxBaseline` | Early empty desktop snapshot stayed cached and hid newly launched Firefox | Re-query non-settled desktop root cache until populated | `TestNativeFirefoxBaseline`, `internal/atspi/lifecycle_go_test.go` (`b489ecb9`) |
+| Unbacked `"6/6"` shorthand | Narrow smoke check summary was written in a way that read like full desktop parity | Use 3-bucket reporting with exact commands, build tags, test names, and timings | `AGENTS.md` 3-bucket rule |
+| `!atspi_purego` gated tests | `go test -tags atspi_purego` silently reported `[no tests to run]` for gated legacy tests | Track exact count of `//go:build !atspi_purego` test files on every preflight run | `tests/check_purego_gates.sh` |
+| Author headers on `*_go.go` files | Newly added AI/OpenCode-authored files risked carrying copied upstream author headers (`Storm Dragon` / `Angus Kola`) | Audit author headers on newly added `internal/atspi/*_go.go` files before commit | `tests/check_purego_gates.sh` (non-fatal warning) |
 
 ---
 
