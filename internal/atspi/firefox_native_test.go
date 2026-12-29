@@ -6,6 +6,7 @@ package atspi
 
 import (
 	"context"
+	"errors"
 	"os"
 	"os/exec"
 	"strings"
@@ -54,18 +55,30 @@ func TestNativeFirefoxBaseline(t *testing.T) {
 	if out, err := exec.CommandContext(ctx, "xdotool", "windowfocus", strings.Fields(string(window))[0]).CombinedOutput(); err != nil {
 		t.Fatalf("focus Firefox: %s: %v", out, err)
 	}
-	var tree *AccessibleTree
+	var (
+		tree    *AccessibleTree
+		heading ObjectReference
+		findErr error
+	)
 	for ctx.Err() == nil {
 		tree, err = adapter.CaptureDesktop(ctx)
-		if err == nil && findFirefoxNamedReference(t, tree, "Firefox baseline heading").Valid() {
-			break
+		if err == nil {
+			heading, findErr = findFirefoxNamedReferenceErr(tree, "Firefox baseline heading")
+			if findErr == nil && heading.Valid() {
+				break
+			}
+			if findErr != nil && !isTransientFirefoxTreeError(findErr) {
+				t.Fatal(findErr)
+			}
 		}
 		time.Sleep(200 * time.Millisecond)
 	}
 	if err != nil {
 		t.Fatalf("capture Firefox desktop: %v", err)
 	}
-	heading := findFirefoxNamedReference(t, tree, "Firefox baseline heading")
+	if findErr != nil {
+		t.Fatalf("search Firefox desktop for heading: %v", findErr)
+	}
 	if !heading.Valid() {
 		t.Fatal("Firefox page heading absent from AT-SPI tree")
 	}
@@ -247,9 +260,21 @@ chromeFocus:
 
 func findFirefoxNamedReference(t *testing.T, tree *AccessibleTree, name string) ObjectReference {
 	t.Helper()
-	root, err := tree.Root()
+	ref, err := findFirefoxNamedReferenceErr(tree, name)
 	if err != nil {
 		t.Fatal(err)
+	}
+	return ref
+}
+
+func isTransientFirefoxTreeError(err error) bool {
+	return errors.Is(err, ErrIncompleteTree) || errors.Is(err, ErrStaleSnapshot) || errors.Is(err, ErrStaleObject)
+}
+
+func findFirefoxNamedReferenceErr(tree *AccessibleTree, name string) (ObjectReference, error) {
+	root, err := tree.Root()
+	if err != nil {
+		return ObjectReference{}, err
 	}
 	pending := []ObjectReference{root}
 	for len(pending) != 0 {
@@ -258,22 +283,22 @@ func findFirefoxNamedReference(t *testing.T, tree *AccessibleTree, name string) 
 		pending = pending[:last]
 		snapshot, resolveErr := tree.Resolve(current)
 		if resolveErr != nil {
-			t.Fatal(resolveErr)
+			return ObjectReference{}, resolveErr
 		}
 		if snapshot.Name == name {
-			return current
+			return current, nil
 		}
 		child, ok, childErr := tree.FirstChild(current)
 		if childErr != nil {
-			t.Fatal(childErr)
+			return ObjectReference{}, childErr
 		}
 		for ok {
 			pending = append(pending, child)
 			child, ok, childErr = tree.NextSibling(child)
 			if childErr != nil {
-				t.Fatal(childErr)
+				return ObjectReference{}, childErr
 			}
 		}
 	}
-	return ObjectReference{}
+	return ObjectReference{}, nil
 }

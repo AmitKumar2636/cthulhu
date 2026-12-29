@@ -225,6 +225,12 @@ func TestGoAdapterStopInterruptsPendingCapture(t *testing.T) {
 		if call.Method == ATSPIApplicationBusAddress {
 			return nil, dbus.Error{Name: "org.freedesktop.DBus.Error.UnknownMethod"}
 		}
+		if call.Method == ATSPIAccessibleGetRoleName {
+			return []any{"document web"}, nil
+		}
+		if call.Method == ATSPIAccessibleGetState {
+			return []any{[]uint32{0}}, nil
+		}
 		if call.Method == ATSPIAccessibleGetRole {
 			startedOnce.Do(func() { close(fetchStarted) })
 			<-ctx.Done()
@@ -1833,5 +1839,175 @@ func TestGoAdapterDesktopPrefetchCacheGetItemsOnce(t *testing.T) {
 	}
 	if expiredGetItems != 1 {
 		t.Fatalf("timed-out Cache.GetItems retried (%d calls), want 1", expiredGetItems)
+	}
+}
+
+func TestGoAdapterCaptureDocumentResolvesRoot(t *testing.T) {
+	bus := ":1.77"
+	appID := ObjectID{BusName: bus, Path: "/org/a11y/atspi/accessible/app"}
+	frameID := ObjectID{BusName: bus, Path: "/org/a11y/atspi/accessible/frame"}
+	chromeID := ObjectID{BusName: bus, Path: "/org/a11y/atspi/accessible/chrome"}
+	docID := ObjectID{BusName: bus, Path: "/org/a11y/atspi/accessible/doc"}
+	headingID := ObjectID{BusName: bus, Path: "/org/a11y/atspi/accessible/heading"}
+	linkID := ObjectID{BusName: bus, Path: "/org/a11y/atspi/accessible/link"}
+
+	type fakeNode struct {
+		role     uint32
+		roleName string
+		name     string
+		parent   ObjectID
+		children []DBusObjRef
+	}
+	nodes := map[string]fakeNode{
+		appID.Path: {
+			role:     ATSPIRoleApplication,
+			roleName: "application",
+			name:     "Browser",
+			children: []DBusObjRef{{BusName: bus, Path: dbus.ObjectPath(frameID.Path)}},
+		},
+		frameID.Path: {
+			role:     ATSPIRoleFrame,
+			roleName: "frame",
+			name:     "Browser Window",
+			parent:   appID,
+			children: []DBusObjRef{
+				{BusName: bus, Path: dbus.ObjectPath(chromeID.Path)},
+				{BusName: bus, Path: dbus.ObjectPath(docID.Path)},
+			},
+		},
+		chromeID.Path: {
+			role:     ATSPIRoleComboBox,
+			roleName: "combo box",
+			name:     "Address bar",
+			parent:   frameID,
+		},
+		docID.Path: {
+			role:     ATSPIRoleDocumentWeb,
+			roleName: "document web",
+			name:     "Test Page",
+			parent:   frameID,
+			children: []DBusObjRef{
+				{BusName: bus, Path: dbus.ObjectPath(headingID.Path)},
+				{BusName: bus, Path: dbus.ObjectPath(linkID.Path)},
+			},
+		},
+		headingID.Path: {
+			role:     ATSPIRoleHeading,
+			roleName: "heading",
+			name:     "Page Heading",
+			parent:   docID,
+		},
+		linkID.Path: {
+			role:     ATSPIRoleLink,
+			roleName: "link",
+			name:     "Page Link",
+			parent:   docID,
+		},
+	}
+
+	caller := makeFakeATSPICaller(func(ctx context.Context, call DBusCall) ([]any, error) {
+		if vals, err, ok := handleRegistryAndMatch(call); ok {
+			return vals, err
+		}
+		if call.Method == CacheGetItemsMethod {
+			return nil, dbus.Error{Name: "org.freedesktop.DBus.Error.UnknownInterface"}
+		}
+		if call.Method == ATSPIApplicationBusAddress {
+			return nil, dbus.Error{Name: "org.freedesktop.DBus.Error.UnknownMethod"}
+		}
+		node, ok := nodes[string(call.Path)]
+		if !ok {
+			return nil, dbus.Error{Name: "org.freedesktop.DBus.Error.UnknownObject"}
+		}
+		if call.Method == dbusPropertiesGetMethod && len(call.Args) == 2 {
+			if prop, _ := call.Args[1].(string); prop == "Parent" {
+				if node.parent.Valid() {
+					return []any{dbus.MakeVariant([]any{node.parent.BusName, dbus.ObjectPath(node.parent.Path)})}, nil
+				}
+				return []any{dbus.MakeVariant([]any{"", dbus.ObjectPath(atspiNullObjectPath)})}, nil
+			}
+		}
+		if call.Method == ATSPIAccessibleGetRoleName {
+			return []any{node.roleName}, nil
+		}
+		base := handleSimpleAccessible(node.role, node.name, node.children, encodeTestStateWords(ATSPIStateVisible, ATSPIStateShowing))
+		if vals, err, handled := base(call); handled {
+			return vals, err
+		}
+		return nil, dbus.Error{Name: "org.freedesktop.DBus.Error.UnknownMethod"}
+	})
+
+	adapter := NewGoAdapter(GoAdapterConfig{
+		Transport: GoBackendTransport{
+			Shared:  caller,
+			Signals: make(chan *dbus.Signal, 4),
+		},
+		EventTypes:         []string{},
+		CachePrepareBudget: 20 * time.Millisecond,
+	})
+	ctx := context.Background()
+	if err := adapter.Start(ctx); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	defer func() { _ = adapter.Stop(ctx) }()
+
+	// Capturing from a child link resolves the enclosing document root and includes sibling heading.
+	linkTree, err := adapter.CaptureDocument(ctx, linkID)
+	if err != nil {
+		t.Fatalf("CaptureDocument(linkID): %v", err)
+	}
+	rootRef, err := linkTree.Root()
+	if err != nil {
+		t.Fatalf("Root: %v", err)
+	}
+	if rootRef.ID() != docID {
+		t.Fatalf("CaptureDocument(linkID) root = %v, want %v", rootRef.ID(), docID)
+	}
+	headingRef, err := linkTree.Reference(headingID)
+	if err != nil {
+		t.Fatalf("sibling heading missing from document tree: %v", err)
+	}
+	headingSnap, err := linkTree.Resolve(headingRef)
+	if err != nil || headingSnap.Name != "Page Heading" {
+		t.Fatalf("sibling heading resolve = %+v, err=%v", headingSnap, err)
+	}
+
+	// Capturing from a different child of the same document reuses the same document root slot.
+	headingTree, err := adapter.CaptureDocument(ctx, headingID)
+	if err != nil {
+		t.Fatalf("CaptureDocument(headingID): %v", err)
+	}
+	headingRootRef, err := headingTree.Root()
+	if err != nil {
+		t.Fatalf("headingTree.Root: %v", err)
+	}
+	if headingRootRef.ID() != docID {
+		t.Fatalf("CaptureDocument(headingID) root = %v, want %v", headingRootRef.ID(), docID)
+	}
+	run := adapter.currentRun()
+	if run == nil || run.docSlots.ActiveRoot() != docID || run.docSlots.StashedLen() != 0 {
+		t.Fatalf("docSlots active=%v stashed=%d, want active=%v stashed=0",
+			run.docSlots.ActiveRoot(), run.docSlots.StashedLen(), docID)
+	}
+
+	// CaptureDocumentText also resolves the enclosing document root.
+	textTree, err := adapter.CaptureDocumentText(ctx, linkID)
+	if err != nil {
+		t.Fatalf("CaptureDocumentText(linkID): %v", err)
+	}
+	textRootRef, err := textTree.Root()
+	if err != nil {
+		t.Fatalf("textTree.Root: %v", err)
+	}
+	if textRootRef.ID() != docID {
+		t.Fatalf("CaptureDocumentText(linkID) root = %v, want %v", textRootRef.ID(), docID)
+	}
+
+	// Non-document chrome node returns ErrNotInDocument.
+	if _, err := adapter.CaptureDocument(ctx, chromeID); !errors.Is(err, ErrNotInDocument) {
+		t.Fatalf("CaptureDocument(chromeID) = %v, want ErrNotInDocument", err)
+	}
+	if _, err := adapter.CaptureDocumentText(ctx, chromeID); !errors.Is(err, ErrNotInDocument) {
+		t.Fatalf("CaptureDocumentText(chromeID) = %v, want ErrNotInDocument", err)
 	}
 }

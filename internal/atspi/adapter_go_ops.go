@@ -822,10 +822,10 @@ func (a *GoAdapter) CaptureDocumentContext(ctx context.Context, focus ObjectID) 
 		}
 	}
 	if !result.Document.Valid() && goCtx.Document.Valid() {
-		result.Document = ObjectReference{id: goCtx.Document}
+		result.Document = ObjectReference{id: goCtx.Document, generation: 1}
 	}
 	if !result.TopLevel.Valid() && goCtx.TopLevel.Valid() {
-		result.TopLevel = ObjectReference{id: goCtx.TopLevel}
+		result.TopLevel = ObjectReference{id: goCtx.TopLevel, generation: 1}
 	}
 	return result, nil
 }
@@ -1053,10 +1053,128 @@ func (a *GoAdapter) ReadDocumentCaret(ctx context.Context, position ObjectRefere
 		RawText:        rng.Text,
 		CharacterCount: count,
 	}
-	if unit != DocumentCaretBrailleLine {
+	if unit == DocumentCaretBrailleLine {
+		out = expandGoDocumentText(reqCtx, run, id, snap, out)
+	} else {
 		out.Text = sanitizeSnapshotField(out.Text)
 	}
 	return out, nil
+}
+
+type goEmbeddedTextBudget struct {
+	nodes      int
+	characters int
+	deadline   time.Time
+	incomplete bool
+}
+
+func expandGoDocumentText(ctx context.Context, run *goAdapterRun, id ObjectID, snapshot Snapshot, line DocumentCaretText) DocumentCaretText {
+	line.RawText = line.Text
+	if run == nil || run.textClient == nil || snapshot.Editable || snapshot.Role == "password text" || snapshot.Role == "terminal" || !strings.ContainsRune(line.Text, '\ufffc') {
+		return line
+	}
+	deadline := time.Now().Add(100 * time.Millisecond)
+	if ctxDeadline, ok := ctx.Deadline(); ok && ctxDeadline.Before(deadline) {
+		deadline = ctxDeadline
+	}
+	budget := goEmbeddedTextBudget{nodes: 32, characters: maxSnapshotFieldLength, deadline: deadline}
+	expanded := expandGoEmbeddedText(ctx, run.textClient, id, line.Text, line.Start, 0, &budget)
+	line.applyExpandedText(expanded, snapshot.Name, budget.incomplete)
+	return line
+}
+
+func expandGoEmbeddedText(ctx context.Context, tc *GoTextClient, id ObjectID, content string, start, depth int, budget *goEmbeddedTextBudget) string {
+	var result strings.Builder
+	offset := start - 1
+	for _, char := range content {
+		offset++
+		if budget.characters <= 0 {
+			budget.incomplete = true
+			break
+		}
+		if char != '\ufffc' {
+			result.WriteRune(char)
+			budget.characters--
+			continue
+		}
+		if depth >= 8 || budget.nodes <= 0 || time.Now().After(budget.deadline) {
+			budget.incomplete = true
+			continue
+		}
+		budget.nodes--
+		result.WriteString(expandGoEmbeddedChild(ctx, tc, id, offset, depth+1, budget))
+	}
+	return result.String()
+}
+
+func expandGoEmbeddedChild(ctx context.Context, tc *GoTextClient, parent ObjectID, offset, depth int, budget *goEmbeddedTextBudget) string {
+	idxVals, err := tc.call(ctx, parent, ATSPIHypertextGetLinkIndex, int32(offset))
+	if err != nil {
+		budget.incomplete = true
+		return ""
+	}
+	idx, err := goTextDecodeInt32Reply(idxVals, "link index")
+	if err != nil || idx < 0 {
+		budget.incomplete = true
+		return ""
+	}
+	linkVals, err := tc.call(ctx, parent, ATSPIHypertextGetLink, idx)
+	if err != nil {
+		budget.incomplete = true
+		return ""
+	}
+	linkRef, err := DecodeObjectReferenceValues(linkVals)
+	if err != nil || !linkRef.Valid() {
+		budget.incomplete = true
+		return ""
+	}
+	objVals, err := tc.call(ctx, linkRef.ObjectID(), atspiHyperlinkGetObject, int32(0))
+	if err != nil {
+		budget.incomplete = true
+		return ""
+	}
+	objRef, err := DecodeObjectReferenceValues(objVals)
+	if err != nil || !objRef.Valid() {
+		budget.incomplete = true
+		return ""
+	}
+	childID := objRef.ObjectID()
+	var roleCode uint32
+	if roleVals, rErr := tc.call(ctx, childID, ATSPIAccessibleGetRole); rErr == nil && len(roleVals) == 1 {
+		if rc, ok := roleVals[0].(uint32); ok {
+			roleCode = rc
+		}
+	}
+	if roleCode == ATSPIRolePasswordText {
+		return ""
+	}
+	count, err := tc.GetCharacterCount(ctx, childID)
+	if err != nil || count <= 0 || time.Now().After(budget.deadline) {
+		budget.incomplete = true
+		return ""
+	}
+	if count > maxSnapshotFieldLength {
+		budget.incomplete = true
+	}
+	limit := min(count, maxSnapshotFieldLength)
+	value, err := tc.GetText(ctx, childID, 0, limit)
+	if err != nil {
+		budget.incomplete = true
+		return ""
+	}
+	if !utf8.ValidString(value) || utf8.RuneCountInString(value) != limit {
+		budget.incomplete = true
+	}
+	expanded := expandGoEmbeddedText(ctx, tc, childID, value, 0, depth, budget)
+	switch roleCode {
+	case ATSPIRoleHeading, ATSPIRoleList, ATSPIRoleListItem, ATSPIRoleParagraph,
+		ATSPIRoleSection, ATSPIRoleTable, ATSPIRoleTableCell, ATSPIRoleTableRow:
+		if budget.characters > 0 {
+			expanded += " "
+			budget.characters--
+		}
+	}
+	return expanded
 }
 
 // ReadDocumentCharacters returns a bounded block of raw characters starting at offset.

@@ -827,8 +827,29 @@ func TestGoAdapterOpsDocumentTextActionsAndBraille(t *testing.T) {
 	if err != nil {
 		t.Fatalf("CaptureDocumentContext failed: %v", err)
 	}
-	if docCtx.Document.ID() != docID {
-		t.Fatalf("DocumentContext.Document = %v, want %v", docCtx.Document.ID(), docID)
+	if !docCtx.Document.Valid() || !docCtx.TopLevel.Valid() {
+		t.Fatalf("DocumentContext invalid refs: Document=%+v TopLevel=%+v", docCtx.Document, docCtx.TopLevel)
+	}
+	if docCtx.Document.ID() != docID || docCtx.TopLevel.ID() != docID {
+		t.Fatalf("DocumentContext = (doc=%v top=%v), want %v", docCtx.Document.ID(), docCtx.TopLevel.ID(), docID)
+	}
+	// CaptureDocumentContext without an installed documentTree still returns valid refs.
+	adapter.stateMu.Lock()
+	savedTree := adapter.documentTree
+	adapter.documentTree = nil
+	adapter.stateMu.Unlock()
+	noTreeCtx, err := adapter.CaptureDocumentContext(ctx, linkID)
+	adapter.stateMu.Lock()
+	adapter.documentTree = savedTree
+	adapter.stateMu.Unlock()
+	if err != nil {
+		t.Fatalf("CaptureDocumentContext (no documentTree) failed: %v", err)
+	}
+	if !noTreeCtx.Document.Valid() || !noTreeCtx.TopLevel.Valid() {
+		t.Fatalf("DocumentContext (no documentTree) invalid refs: Document=%+v TopLevel=%+v", noTreeCtx.Document, noTreeCtx.TopLevel)
+	}
+	if noTreeCtx.Document.ID() != docID || noTreeCtx.TopLevel.ID() != docID {
+		t.Fatalf("DocumentContext (no documentTree) = (doc=%v top=%v), want %v", noTreeCtx.Document.ID(), noTreeCtx.TopLevel.ID(), docID)
 	}
 	if _, err := adapter.CaptureDocumentContext(ctx, chromeID); !errors.Is(err, ErrNotInDocument) {
 		t.Fatalf("CaptureDocumentContext(chrome combo box) = %v, want ErrNotInDocument", err)

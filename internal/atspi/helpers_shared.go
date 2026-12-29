@@ -23,13 +23,16 @@ func dialAccessibilityBus(ctx context.Context) (*dbus.Conn, error) {
 		return nil, err
 	}
 	defer sessionBus.Close()
+	a11yBusObj := sessionBus.Object("org.a11y.Bus", "/org/a11y/bus")
 	var address string
-	if err := sessionBus.Object("org.a11y.Bus", "/org/a11y/bus").CallWithContext(ctx, "org.a11y.Bus.GetAddress", 0).Store(&address); err != nil {
+	if err := a11yBusObj.CallWithContext(ctx, "org.a11y.Bus.GetAddress", 0).Store(&address); err != nil {
 		return nil, err
 	}
 	if address == "" {
 		return nil, errors.New("AT-SPI bus address is empty")
 	}
+	// Best-effort enable accessibility in cold sessions (matching at-spi2-core's atspi_init()).
+	_ = a11yBusObj.CallWithContext(ctx, "org.freedesktop.DBus.Properties.Set", 0, "org.a11y.Status", "IsEnabled", dbus.MakeVariant(true)).Err
 	return connectDBusWithSetupContext(ctx, address)
 }
 

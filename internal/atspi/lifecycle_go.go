@@ -344,6 +344,56 @@ func (a *GoAdapter) lookupCachedSnapshot(id ObjectID) (Snapshot, bool) {
 	return entry.snapshot, ok
 }
 
+func (a *GoAdapter) lookupCachedSnapshotWithParent(id ObjectID) (Snapshot, ObjectID, bool) {
+	if a == nil || !id.Valid() {
+		return Snapshot{}, ObjectID{}, false
+	}
+	for _, tree := range a.activeTrees() {
+		tree.mu.RLock()
+		entry, ok := tree.nodes[id]
+		var snap Snapshot
+		var parent ObjectID
+		if ok {
+			snap = entry.snapshot
+			if entry.hasParent {
+				parent = entry.parent
+			}
+		}
+		tree.mu.RUnlock()
+		if ok {
+			return snap, parent, true
+		}
+	}
+	return Snapshot{}, ObjectID{}, false
+}
+
+func (a *GoAdapter) resolveGoDocumentRoot(ctx context.Context, run *goAdapterRun, focus ObjectID) (ObjectID, error) {
+	if snap, _, ok := a.lookupCachedSnapshotWithParent(focus); ok {
+		if snap.Defunct {
+			return ObjectID{}, fmt.Errorf("%w: %s", ErrDocumentRetired, focus.Path)
+		}
+		if IsWebDocumentRole(snap.Role) {
+			return focus, nil
+		}
+	} else if roleValues, err := run.documentOps.call(ctx, DBusCall{
+		BusName: focus.BusName,
+		Path:    dbus.ObjectPath(focus.Path),
+		Method:  ATSPIAccessibleGetRoleName,
+	}); err == nil {
+		if role, decErr := decodeGoStringReply(roleValues, "GetRoleName"); decErr == nil && IsWebDocumentRole(sanitizeSnapshotField(role)) {
+			return focus, nil
+		}
+	}
+	docCtx, err := run.documentOps.ResolveDocumentContext(ctx, focus, a.lookupCachedSnapshotWithParent)
+	if err != nil {
+		return ObjectID{}, err
+	}
+	if !docCtx.InDocument() {
+		return ObjectID{}, ErrNotInDocument
+	}
+	return docCtx.Document, nil
+}
+
 func isEnrichableEventType(eventType string) bool {
 	if strings.HasPrefix(eventType, "object:property-change:") {
 		return eventType == AccessibleNameEvent || eventType == AccessibleValueEvent
@@ -351,6 +401,7 @@ func isEnrichableEventType(eventType string) bool {
 	switch eventType {
 	case FocusEvent,
 		FocusedStateEvent,
+		CaretEvent,
 		SelectionChangedEvent,
 		SelectedStateEvent,
 		ActiveDescendantEvent,
@@ -544,7 +595,7 @@ func (a *GoAdapter) enrichEvent(raw ATSPIEvent, ev *Event) {
 		mayRedirect := cachedEntry.canHaveChildren &&
 			(eventType == SelectionChangedEvent ||
 				((eventType == FocusEvent || eventType == FocusedStateEvent) && isTableRedirectCandidateRole(cached.Role)))
-		if !mayRedirect {
+		if !mayRedirect && eventType != CaretEvent {
 			mergeEnrichedSnapshot(&ev.Source, cached, eventType, ev.Detail1)
 			if !ev.Window.Valid() {
 				if winID, _, found := resolveGoEventWindow(*ev, ev.Source); found {
@@ -568,6 +619,31 @@ func (a *GoAdapter) enrichEvent(raw ATSPIEvent, ev *Event) {
 	enrichCtx, cancel := context.WithTimeout(run.ctx, defaultGoEnrichTimeout)
 	defer cancel()
 	if a.isSecureInputActive() {
+		return
+	}
+	if eventType == CaretEvent {
+		if cached, ok := a.lookupCachedSnapshot(id); ok {
+			mergeEnrichedSnapshot(&ev.Source, cached, eventType, ev.Detail1)
+		}
+		if run.textClient != nil && !isPasswordRole(ev.Source.Role) && !ev.Source.Defunct {
+			if rng, err := run.textClient.ReadLineAtCaret(enrichCtx, id, ev.Detail1); err == nil && !a.isSecureInputActive() {
+				line := expandGoDocumentText(enrichCtx, run, id, ev.Source, DocumentCaretText{
+					Start:   int(rng.Start),
+					End:     int(rng.End),
+					Text:    rng.Text,
+					RawText: rng.Text,
+				})
+				ev.Source.BrailleLine = line.RawText
+				ev.Source.BrailleLineStart = line.Start
+				ev.Source.Text = line.Text
+				ev.Source.TextCaretKnown = true
+			}
+		}
+		if !ev.Window.Valid() {
+			if winID, _, found := resolveGoEventWindow(*ev, ev.Source); found {
+				ev.Window = winID
+			}
+		}
 		return
 	}
 	res, err := run.snapshotFetcher.FetchNode(enrichCtx, id, GoSnapshotOptions{
@@ -1504,7 +1580,13 @@ func (a *GoAdapter) prepareBusCache(ctx context.Context, run *goAdapterRun, busN
 	}
 	// Use route.Caller directly so a slow/unsupported Cache.GetItems does not
 	// trip the provider's hung-breaker for ordinary per-node fetches.
-	callCtx, cancel := context.WithTimeout(ctx, a.captureTimeout())
+	// Allow a slightly wider cold budget (bounded by caller ctx) so large
+	// browser documents do not spuriously time out before returning the cache.
+	getItemsTimeout := a.captureTimeout()
+	if getItemsTimeout < 2*time.Second {
+		getItemsTimeout = 2 * time.Second
+	}
+	callCtx, cancel := context.WithTimeout(ctx, getItemsTimeout)
 	values, err := route.Caller.Call(callCtx, DBusCall{
 		BusName: busName,
 		Path:    dbus.ObjectPath(CachePath),
@@ -1576,6 +1658,20 @@ func (a *GoAdapter) handleCaptureRequest(run *goAdapterRun, req goCaptureRequest
 	isDocument := req.kind == goCaptureDocument || req.kind == goCaptureDocumentText
 	isDocumentText := req.kind == goCaptureDocumentText
 
+	captureRoot := req.root
+	if isDocument && run.documentOps != nil {
+		resolved, err := a.resolveGoDocumentRoot(capCtx, run, req.root)
+		if err != nil {
+			if run.ctx.Err() != nil {
+				req.result <- goCaptureResult{err: ErrGoAdapterStopped}
+				return
+			}
+			req.result <- goCaptureResult{err: err}
+			return
+		}
+		captureRoot = resolved
+	}
+
 	var prevTree *AccessibleTree
 	var prevReviewBus string
 	a.stateMu.Lock()
@@ -1593,18 +1689,18 @@ func (a *GoAdapter) handleCaptureRequest(run *goAdapterRun, req goCaptureRequest
 	var previous map[ObjectID]GoCachedNode
 	var isSettled func(ObjectID) bool
 	if prevTree != nil && (isDocument || prevReviewBus == req.reviewBus) {
-		if prevRoot, err := prevTree.Root(); err == nil && prevRoot.ID() == req.root {
+		if prevRoot, err := prevTree.Root(); err == nil && prevRoot.ID() == captureRoot {
 			previous = CachedNodesFromTree(prevTree)
 			isSettled = IsChildrenSettledChecker(prevTree)
 		}
 	}
 
 	opts := GoCaptureOptions{
-		Root:              req.root,
+		Root:              captureRoot,
 		ReviewBusName:     req.reviewBus,
 		Document:          isDocument,
 		DocumentText:      isDocumentText,
-		PrepareCache:      a.prepareCacheForRoot(run, req.root),
+		PrepareCache:      a.prepareCacheForRoot(run, captureRoot),
 		IsChildrenSettled: isSettled,
 	}
 	res, err := run.capturer.Capture(capCtx, opts, previous)
@@ -1638,7 +1734,7 @@ func (a *GoAdapter) handleCaptureRequest(run *goAdapterRun, req goCaptureRequest
 	switch req.kind {
 	case goCaptureDocument:
 		if a.documentTextTree != nil {
-			if oldRoot, rootErr := a.documentTextTree.Root(); rootErr != nil || oldRoot.ID() != req.root {
+			if oldRoot, rootErr := a.documentTextTree.Root(); rootErr != nil || oldRoot.ID() != captureRoot {
 				a.documentTextTree = nil
 			}
 		}
@@ -1647,7 +1743,7 @@ func (a *GoAdapter) handleCaptureRequest(run *goAdapterRun, req goCaptureRequest
 		docTextTree = a.documentTextTree
 	case goCaptureDocumentText:
 		if a.documentTree != nil {
-			if oldRoot, rootErr := a.documentTree.Root(); rootErr != nil || oldRoot.ID() != req.root {
+			if oldRoot, rootErr := a.documentTree.Root(); rootErr != nil || oldRoot.ID() != captureRoot {
 				a.documentTree = nil
 			}
 		}
@@ -1661,18 +1757,18 @@ func (a *GoAdapter) handleCaptureRequest(run *goAdapterRun, req goCaptureRequest
 	a.stateMu.Unlock()
 
 	if isDocument {
-		slot := run.docSlots.Rotate(req.root, GoDocumentPage{})
+		slot := run.docSlots.Rotate(captureRoot, GoDocumentPage{})
 		slotRefs := slot.Refs
 		if slotRefs == nil {
 			slotRefs = NewGoReferenceTable()
 		}
 		if res.Generation != 0 {
-			slotRefs.Retain(GoObjectRef{ID: req.root, Generation: res.Generation})
+			slotRefs.Retain(GoObjectRef{ID: captureRoot, Generation: res.Generation})
 		}
 		run.docSlots.SetActive(docTree, docTextTree, slotRefs, GoDocumentPage{})
 	}
 	if res.Generation != 0 {
-		run.refs.Retain(GoObjectRef{ID: req.root, Generation: res.Generation})
+		run.refs.Retain(GoObjectRef{ID: captureRoot, Generation: res.Generation})
 	}
 	req.result <- goCaptureResult{tree: tree}
 }

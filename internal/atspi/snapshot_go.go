@@ -154,22 +154,36 @@ func (fetcher *GoSnapshotFetcher) lookupCachedItem(id ObjectID, opts GoSnapshotO
 	return CachedCacheItem{}, false
 }
 
-func (fetcher *GoSnapshotFetcher) batch(ctx context.Context, busName string, calls []DBusCall, result *GoNodeCaptureResult, expectedGen uint64) ([]DBusBatchResult, error) {
-	if len(calls) == 0 {
-		return []DBusBatchResult{}, nil
-	}
-	results, gen, err := fetcher.Registry.BatchProvider(ctx, busName, calls, fetcher.inFlight(), fetcher.timeout())
+func (fetcher *GoSnapshotFetcher) applyGeneration(gen uint64, result *GoNodeCaptureResult, expectedGen uint64) error {
 	if gen != 0 {
 		if expectedGen != 0 && gen != expectedGen {
 			result.Generation = gen
-			return results, fmt.Errorf("%w: expected %d, got %d", ErrSnapshotGenerationMismatch, expectedGen, gen)
+			return fmt.Errorf("%w: expected %d, got %d", ErrSnapshotGenerationMismatch, expectedGen, gen)
 		}
 		if result.Generation != 0 && gen != result.Generation {
 			prev := result.Generation
 			result.Generation = gen
-			return results, fmt.Errorf("%w: changed from %d to %d", ErrSnapshotGenerationMismatch, prev, gen)
+			return fmt.Errorf("%w: changed from %d to %d", ErrSnapshotGenerationMismatch, prev, gen)
 		}
 		result.Generation = gen
+	}
+	return nil
+}
+
+func (fetcher *GoSnapshotFetcher) batch(ctx context.Context, busName string, calls []DBusCall, result *GoNodeCaptureResult, expectedGen uint64) ([]DBusBatchResult, error) {
+	if len(calls) == 0 {
+		return nil, nil
+	}
+	if len(calls) == 1 {
+		vals, gen, err := fetcher.Registry.CallProvider(ctx, busName, calls[0], fetcher.timeout())
+		if genErr := fetcher.applyGeneration(gen, result, expectedGen); genErr != nil {
+			return []DBusBatchResult{{Values: vals, Err: err}}, genErr
+		}
+		return []DBusBatchResult{{Values: vals, Err: err}}, nil
+	}
+	results, gen, err := fetcher.Registry.BatchProvider(ctx, busName, calls, fetcher.inFlight(), fetcher.timeout())
+	if genErr := fetcher.applyGeneration(gen, result, expectedGen); genErr != nil {
+		return results, genErr
 	}
 	if err != nil {
 		return results, err
@@ -269,6 +283,229 @@ func (fetcher *GoSnapshotFetcher) FetchNode(ctx context.Context, id ObjectID, op
 		}
 	}
 
+	// Fast path: when role, states, and interfaces are all cached and the node
+	// is live with no children to fetch, coalesce core (GetAttributes) and
+	// optional interface queries into a single BatchProvider call instead of two.
+	fetchChildren := !opts.SkipChildren && !result.Snapshot.Defunct && !hasChildren && !(hasChildCount && result.Snapshot.ChildCount == 0)
+	if hasRole && hasStates && hasInterfaces && !fetchChildren && !result.Snapshot.Defunct {
+		if result.Snapshot.Autocomplete && result.Snapshot.Role != "entry" {
+			result.Snapshot.Autocomplete = false
+		}
+		ifaceAllowed := func(iface string) bool {
+			return containsInterface(result.Interfaces, iface)
+		}
+		isPassword := result.Snapshot.Role == "password text"
+		wantBounds := opts.IncludeBounds && ifaceAllowed(ATSPIComponentIface)
+		wantTextCount := !isPassword &&
+			(opts.IncludeText || (opts.IncludeDocumentMetadata && isDocumentMetricRole(result.Snapshot.Role))) &&
+			ifaceAllowed(ATSPITextIface)
+		wantActions := (opts.IncludeActions || opts.IncludeDocumentMetadata) && ifaceAllowed(ATSPIActionIface)
+		wantValue := !isPassword && (opts.IncludeValue || isSnapshotValueRole(result.Snapshot.Role)) && ifaceAllowed(ATSPIValueIface)
+		wantTable := (opts.IncludeTable || opts.IncludeDocumentMetadata) &&
+			(result.Snapshot.Role == "table" || result.Snapshot.Role == "tree table") &&
+			ifaceAllowed(ATSPITableIface)
+		wantTableCell := (opts.IncludeTable || opts.IncludeDocumentMetadata) &&
+			(result.Snapshot.Role == "table cell" || result.Snapshot.Role == "column header" || result.Snapshot.Role == "row header") &&
+			ifaceAllowed(ATSPITableCellIface)
+
+		type combinedKind uint8
+		const (
+			combAttributes combinedKind = iota
+			combExtents
+			combCharCount
+			combNActions
+			combValueCurrent
+			combValueMin
+			combValueMax
+			combValueMinInc
+			combValueText
+			combTableRows
+			combTableCols
+			combTableCellSpan
+		)
+		var kindsBuf [12]combinedKind
+		var callsBuf [12]DBusCall
+		kinds := kindsBuf[:0]
+		calls := callsBuf[:0]
+		addComb := func(kind combinedKind, method string, args ...any) {
+			kinds = append(kinds, kind)
+			calls = append(calls, DBusCall{
+				BusName: id.BusName,
+				Path:    path,
+				Method:  method,
+				Args:    args,
+			})
+		}
+
+		addComb(combAttributes, ATSPIAccessibleGetAttributes)
+		if wantBounds {
+			addComb(combExtents, ATSPIComponentGetExtents, ATSPICoordScreen)
+		}
+		if wantTextCount {
+			addComb(combCharCount, dbusPropertiesGetMethod, ATSPITextIface, atspiTextCharacterCount)
+		}
+		if wantActions {
+			addComb(combNActions, dbusPropertiesGetMethod, ATSPIActionIface, "NActions")
+		}
+		if wantValue {
+			addComb(combValueCurrent, dbusPropertiesGetMethod, ATSPIValueIface, "CurrentValue")
+			addComb(combValueMin, dbusPropertiesGetMethod, ATSPIValueIface, "MinimumValue")
+			addComb(combValueMax, dbusPropertiesGetMethod, ATSPIValueIface, "MaximumValue")
+			addComb(combValueMinInc, dbusPropertiesGetMethod, ATSPIValueIface, "MinimumIncrement")
+			addComb(combValueText, dbusPropertiesGetMethod, ATSPIValueIface, "Text")
+		}
+		if wantTable {
+			addComb(combTableRows, dbusPropertiesGetMethod, ATSPITableIface, "NRows")
+			addComb(combTableCols, dbusPropertiesGetMethod, ATSPITableIface, "NColumns")
+		}
+		if wantTableCell {
+			addComb(combTableCellSpan, atspiTableCellRowColSpanMeth)
+		}
+
+		results, err := fetcher.batch(ctx, id.BusName, calls, &result, opts.ExpectedGeneration)
+		if err != nil {
+			return result, err
+		}
+
+		var (
+			attributes  map[string]string
+			objectGone  error
+			serviceGone error
+			actionCount int32
+			valCurOK    bool
+			valMinOK    bool
+			valMaxOK    bool
+			valMinIncOK bool
+			valCur      float64
+			valMin      float64
+			valMax      float64
+			valMinInc   float64
+			valText     string
+			charCountOK bool
+		)
+		for i, kind := range kinds {
+			res := results[i]
+			if res.Err != nil {
+				if kind == combAttributes {
+					errKind := ClassifyDBusError(res.Err)
+					if errKind == DBusErrorObjectMissing {
+						objectGone = WrapDBusError(res.Err)
+					} else if errKind == DBusErrorServiceGone {
+						serviceGone = WrapDBusError(res.Err)
+					}
+				}
+				continue
+			}
+			switch kind {
+			case combAttributes:
+				if len(res.Values) == 1 {
+					if decoded, decErr := DecodeAttributes(res.Values[0]); decErr == nil {
+						attributes = decoded
+					}
+				}
+			case combExtents:
+				if rect, decErr := DecodeExtentsValues(res.Values); decErr == nil && rect.Valid() {
+					result.Bounds = rect.Rectangle()
+					result.BoundsValid = true
+				}
+			case combCharCount:
+				if count, ok := decodeInt32Property(res.Values); ok && count >= 0 {
+					result.Snapshot.CharacterCount = int(count)
+					charCountOK = true
+				}
+			case combNActions:
+				if count, ok := decodeInt32Property(res.Values); ok && count > 0 {
+					actionCount = count
+				}
+			case combValueCurrent:
+				if v, ok := decodeFloat64Property(res.Values); ok {
+					valCur = v
+					valCurOK = true
+				}
+			case combValueMin:
+				if v, ok := decodeFloat64Property(res.Values); ok {
+					valMin = v
+					valMinOK = true
+				}
+			case combValueMax:
+				if v, ok := decodeFloat64Property(res.Values); ok {
+					valMax = v
+					valMaxOK = true
+				}
+			case combValueMinInc:
+				if v, ok := decodeFloat64Property(res.Values); ok {
+					valMinInc = v
+					valMinIncOK = true
+				}
+			case combValueText:
+				if v, ok := decodeStringProperty(res.Values); ok {
+					valText = v
+				}
+			case combTableRows:
+				if v, ok := decodeInt32Property(res.Values); ok && v >= 0 {
+					result.Snapshot.TableRowCount = int(v)
+				}
+			case combTableCols:
+				if v, ok := decodeInt32Property(res.Values); ok && v >= 0 {
+					result.Snapshot.TableColumnCount = int(v)
+				}
+			case combTableCellSpan:
+				if row, col, rSpan, cSpan, ok := decodeRowColumnSpan(res.Values); ok {
+					result.Snapshot.TableRowIndex = int(row)
+					result.Snapshot.TableColumnIndex = int(col)
+					result.Snapshot.TableRowSpan = int(rSpan)
+					result.Snapshot.TableColumnSpan = int(cSpan)
+					result.Snapshot.TablePositionKnown = row >= 0 && col >= 0 && rSpan > 0 && cSpan > 0
+				}
+			}
+		}
+
+		if objectGone != nil {
+			result.Snapshot.Defunct = true
+			result.ChildrenUnavailable = true
+			return result, objectGone
+		}
+		if serviceGone != nil {
+			return result, serviceGone
+		}
+
+		fetcher.applyAttributes(&result.Snapshot, attributes)
+
+		if !opts.SkipApplicationMetadata {
+			if err := fetcher.populateApplicationMetadata(ctx, id, &result); err != nil {
+				return result, err
+			}
+		}
+
+		if valText != "" && !isPassword {
+			result.Snapshot.ValueText = fetcher.sanitizeField(valText)
+		}
+		if valCurOK && valMinOK && valMaxOK {
+			result.Snapshot.CurrentValue = valCur
+			result.Snapshot.MinimumValue = valMin
+			result.Snapshot.MaximumValue = valMax
+			result.Snapshot.ValueKnown = true
+			if valMinIncOK {
+				result.Snapshot.MinimumIncrement = valMinInc
+			} else {
+				result.Snapshot.MinimumIncrement = (valMax - valMin) / 100.0
+			}
+		}
+
+		followUpText := charCountOK && fetcher.eligibleForUnnamedDocumentTextDigest(result)
+		followUpActions := actionCount > 0
+		if followUpText || followUpActions {
+			if err := fetcher.fetchFollowUp(ctx, id, path, followUpText, followUpActions, actionCount, &result); err != nil {
+				return result, err
+			}
+		}
+		fetcher.populateTextChildren(ctx, id, opts, hasInterfaces, &result)
+		if isPassword {
+			redactPasswordSnapshot(&result)
+		}
+		return result, nil
+	}
+
 	// Build the core batch for all fields missing from the cache.
 	type coreKind uint8
 	const (
@@ -323,7 +560,6 @@ func (fetcher *GoSnapshotFetcher) FetchNode(ctx context.Context, id ObjectID, op
 	if !hasInterfaces {
 		addCore(coreInterfaces, ATSPIAccessibleGetInterfaces)
 	}
-	fetchChildren := !opts.SkipChildren && !result.Snapshot.Defunct && !hasChildren && !(hasChildCount && result.Snapshot.ChildCount == 0)
 	if fetchChildren {
 		addCore(coreChildren, ATSPIAccessibleGetChildren)
 	}
@@ -656,93 +892,123 @@ func (fetcher *GoSnapshotFetcher) FetchNode(ctx context.Context, id ObjectID, op
 			}
 		}
 
-		// Follow-up batch for bounded unnamed document leaf text digest and
-		// Action names/keybindings.
 		followUpText := charCountOK && fetcher.eligibleForUnnamedDocumentTextDigest(result)
 		followUpActions := actionCount > 0
 		if followUpText || followUpActions {
-			var (
-				followCalls []DBusCall
-				textCallIdx = -1
-				actionNames []int
-			)
-			if followUpText {
-				textCallIdx = len(followCalls)
-				followCalls = append(followCalls, DBusCall{
-					BusName: id.BusName,
-					Path:    path,
-					Method:  ATSPITextGetText,
-					Args:    []any{int32(0), int32(result.Snapshot.CharacterCount)},
-				})
-			}
-			if followUpActions {
-				limit := int(actionCount)
-				if limit > maxSnapshotActionInspectCount {
-					limit = maxSnapshotActionInspectCount
-				}
-				actionNames = make([]int, limit)
-				for i := 0; i < limit; i++ {
-					actionNames[i] = len(followCalls)
-					followCalls = append(followCalls, DBusCall{
-						BusName: id.BusName,
-						Path:    path,
-						Method:  atspiActionGetNameMethod,
-						Args:    []any{int32(i)},
-					})
-				}
-			}
-
-			followResults, err := fetcher.batch(ctx, id.BusName, followCalls, &result, result.Generation)
-			if err != nil {
+			if err := fetcher.fetchFollowUp(ctx, id, path, followUpText, followUpActions, actionCount, &result); err != nil {
 				return result, err
 			}
+		}
+	}
 
-			if textCallIdx >= 0 && followResults[textCallIdx].Err == nil && len(followResults[textCallIdx].Values) == 1 {
-				if content, ok := followResults[textCallIdx].Values[0].(string); ok {
-					if utf8.ValidString(content) && utf8.RuneCountInString(content) == result.Snapshot.CharacterCount {
-						result.DocumentTextDigest = computeUnnamedDocumentTextDigest(content)
-						if result.Snapshot.Role == "heading" {
-							result.Snapshot.Text = fetcher.sanitizeField(content)
-						}
-					}
-				}
-			}
+	fetcher.populateTextChildren(ctx, id, opts, hasInterfaces, &result)
+	if isPassword {
+		redactPasswordSnapshot(&result)
+	}
+	return result, nil
+}
 
-			if followUpActions {
-				isAnchor := result.Snapshot.HTMLTag == "a"
-				sawDoDefault := false
-				for i := range actionNames {
-					res := followResults[actionNames[i]]
-					if res.Err != nil || len(res.Values) != 1 {
-						continue
-					}
-					name, ok := res.Values[0].(string)
-					if !ok {
-						continue
-					}
-					if priority := documentActionDirectPriority(name, isAnchor); priority > 0 {
-						result.Snapshot.SupportsClick = true
-						break
-					}
-					if isAnchor && strings.EqualFold(name, "doDefault") {
-						sawDoDefault = true
-					}
-				}
-				if !result.Snapshot.SupportsClick && sawDoDefault && len(result.Children) > 0 {
-					labelled, err := fetcher.anchorHasClickLabel(ctx, id.BusName, result.Children, &result)
-					if err != nil {
-						return result, err
-					}
-					result.Snapshot.SupportsClick = labelled
+func (fetcher *GoSnapshotFetcher) populateTextChildren(ctx context.Context, id ObjectID, opts GoSnapshotOptions, hasInterfaces bool, result *GoNodeCaptureResult) {
+	if opts.SkipChildren || (!opts.IncludeDocumentMetadata && !opts.IncludeText) {
+		return
+	}
+	if result.Snapshot.Defunct || result.Snapshot.Role == "password text" {
+		return
+	}
+	if result.Snapshot.CharacterCount <= 0 {
+		return
+	}
+	hasChildren := len(result.Children) > 0 || (result.Snapshot.ChildCountKnown && result.Snapshot.ChildCount > 0)
+	if !hasChildren || !hasInterfaces || !containsInterface(result.Interfaces, ATSPIHypertextIface) {
+		return
+	}
+	textClient := NewGoTextClient(fetcher.Registry)
+	textClient.CallTimeout = fetcher.timeout()
+	links, err := textClient.FetchHypertextLinks(ctx, id)
+	if err != nil || len(links) == 0 {
+		return
+	}
+	result.Snapshot.TextChildren = BuildTextChildren(links)
+}
+
+func (fetcher *GoSnapshotFetcher) fetchFollowUp(ctx context.Context, id ObjectID, path dbus.ObjectPath, followUpText, followUpActions bool, actionCount int32, result *GoNodeCaptureResult) error {
+	var (
+		callsBuf    [4]DBusCall
+		followCalls = callsBuf[:0]
+		textCallIdx = -1
+		actionStart = -1
+		actionLimit int
+	)
+	if followUpText {
+		textCallIdx = len(followCalls)
+		followCalls = append(followCalls, DBusCall{
+			BusName: id.BusName,
+			Path:    path,
+			Method:  ATSPITextGetText,
+			Args:    []any{int32(0), int32(result.Snapshot.CharacterCount)},
+		})
+	}
+	if followUpActions {
+		actionLimit = int(actionCount)
+		if actionLimit > maxSnapshotActionInspectCount {
+			actionLimit = maxSnapshotActionInspectCount
+		}
+		actionStart = len(followCalls)
+		for i := 0; i < actionLimit; i++ {
+			followCalls = append(followCalls, DBusCall{
+				BusName: id.BusName,
+				Path:    path,
+				Method:  atspiActionGetNameMethod,
+				Args:    []any{int32(i)},
+			})
+		}
+	}
+
+	followResults, err := fetcher.batch(ctx, id.BusName, followCalls, result, result.Generation)
+	if err != nil {
+		return err
+	}
+
+	if textCallIdx >= 0 && followResults[textCallIdx].Err == nil && len(followResults[textCallIdx].Values) == 1 {
+		if content, ok := followResults[textCallIdx].Values[0].(string); ok {
+			if utf8.ValidString(content) && utf8.RuneCountInString(content) == result.Snapshot.CharacterCount {
+				result.DocumentTextDigest = computeUnnamedDocumentTextDigest(content)
+				if result.Snapshot.Role == "heading" {
+					result.Snapshot.Text = fetcher.sanitizeField(content)
 				}
 			}
 		}
 	}
 
-	if isPassword {
-		redactPasswordSnapshot(&result)
+	if followUpActions {
+		isAnchor := result.Snapshot.HTMLTag == "a"
+		sawDoDefault := false
+		for i := 0; i < actionLimit; i++ {
+			res := followResults[actionStart+i]
+			if res.Err != nil || len(res.Values) != 1 {
+				continue
+			}
+			name, ok := res.Values[0].(string)
+			if !ok {
+				continue
+			}
+			if priority := documentActionDirectPriority(name, isAnchor); priority > 0 {
+				result.Snapshot.SupportsClick = true
+				break
+			}
+			if isAnchor && strings.EqualFold(name, "doDefault") {
+				sawDoDefault = true
+			}
+		}
+		if !result.Snapshot.SupportsClick && sawDoDefault && len(result.Children) > 0 {
+			labelled, err := fetcher.anchorHasClickLabel(ctx, id.BusName, result.Children, result)
+			if err != nil {
+				return err
+			}
+			result.Snapshot.SupportsClick = labelled
+		}
 	}
-	return result, nil
+	return nil
 }
 
 func (fetcher *GoSnapshotFetcher) applyAppMetadata(result *GoNodeCaptureResult, meta GoApplicationMetadata) {
@@ -1202,6 +1468,26 @@ func parsePositiveIntAttr(raw string) int {
 func normalizeInterfaceList(interfaces []string) []string {
 	if len(interfaces) == 0 {
 		return nil
+	}
+	if len(interfaces) <= 16 {
+		out := make([]string, 0, len(interfaces))
+		for _, iface := range interfaces {
+			trimmed := strings.TrimSpace(iface)
+			if trimmed == "" {
+				continue
+			}
+			dup := false
+			for _, prev := range out {
+				if prev == trimmed {
+					dup = true
+					break
+				}
+			}
+			if !dup {
+				out = append(out, trimmed)
+			}
+		}
+		return out
 	}
 	out := make([]string, 0, len(interfaces))
 	seen := make(map[string]struct{}, len(interfaces))
