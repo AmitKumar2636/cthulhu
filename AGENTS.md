@@ -31,7 +31,7 @@ The pure-Go AT-SPI2 backend lives in `internal/atspi/*_go.go`, `internal/atspi/d
    - fail-closed security on empty/unknown `Role`,
    - silent errors and permanent latches (`batch(1)` error swallowing, short caller timeouts poisoning cache state),
    - full `-race` tests plus the affected live regression suite, and
-   - `bash tests/check_purego_gates.sh`.
+   - `bash tests/check_purego_gates.sh` and `python3 tests/run_purego_live.py`.
 3. **Self-improving loop:** whenever a bug, regression, live failure, or external review exposes a new class of miss, add **one rule to the checklist + one regression test** in the same commit that fixes it. Replace stale notes instead of letting docs drift.
 4. **3-bucket reporting:** always separate **Verified** (exact command, build tag, test names, timings), **Failing / regressed**, and **Not tested / gated / unwired**. Never use unbacked shorthand like `"6/6 parity"`.
 5. **Push verified milestones automatically:** Once a milestone/wave passes the verification gate (red-team review, `-race` tests, `bash tests/check_purego_gates.sh`, and relevant live tests) and is committed on the working branch (`go-atspi-backend`), push it to `origin` without asking again. Never force-push and never push to `master` or `upstream`.

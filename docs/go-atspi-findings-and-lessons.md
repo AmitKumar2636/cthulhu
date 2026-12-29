@@ -240,6 +240,7 @@ The earlier `"6/6"` shorthand at `35c731f8` overstated scope: it covered only a 
 ### 6.2 Verified 8/8 Live Test Scoreboard (Private Xvfb)
 
 Run environment: private `Xvfb` + `dbus-run-session` + `at-spi-bus-launcher --launch-immediately`, `-tags atspi_purego`, **14s** wall time, **0** stray processes. This is an **8-test private-Xvfb verification**, not full desktop parity.
+Reproducible runner: `python3 tests/run_purego_live.py` (default 11-test matrix; supports `--list`, `--only <name>`, `--tags`, and `--json <path>`).
 
 | Test | Duration | Result |
 | --- | ---: | --- |
