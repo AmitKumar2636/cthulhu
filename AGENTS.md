@@ -34,6 +34,7 @@ The pure-Go AT-SPI2 backend lives in `internal/atspi/*_go.go`, `internal/atspi/d
    - `bash tests/check_purego_gates.sh`.
 3. **Self-improving loop:** whenever a bug, regression, live failure, or external review exposes a new class of miss, add **one rule to the checklist + one regression test** in the same commit that fixes it. Replace stale notes instead of letting docs drift.
 4. **3-bucket reporting:** always separate **Verified** (exact command, build tag, test names, timings), **Failing / regressed**, and **Not tested / gated / unwired**. Never use unbacked shorthand like `"6/6 parity"`.
+5. **Push verified milestones automatically:** Once a milestone/wave passes the verification gate (red-team review, `-race` tests, `bash tests/check_purego_gates.sh`, and relevant live tests) and is committed on the working branch (`go-atspi-backend`), push it to `origin` without asking again. Never force-push and never push to `master` or `upstream`.
 
 Reader-independent Go code shared with Fenrir lives in
 `git.stormux.org/storm/screenreader-common`; check it before duplicating pure
