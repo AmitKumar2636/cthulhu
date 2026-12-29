@@ -553,6 +553,18 @@ func TestWireVariantUnwrappingAndAttributesMatch(t *testing.T) {
 	if _, err := DecodeEventProperties("bad"); !errors.Is(err, ErrWireMalformed) {
 		t.Fatalf("bad event properties error = %v", err)
 	}
+	if attrs, err := DecodeAttributes(map[string]string{}); err != nil || len(attrs) != 0 {
+		t.Fatalf("DecodeAttributes(empty map[string]string) = %#v, %v", attrs, err)
+	}
+	if attrs, err := DecodeAttributes(map[string]any{}); err != nil || len(attrs) != 0 {
+		t.Fatalf("DecodeAttributes(empty map[string]any) = %#v, %v", attrs, err)
+	}
+	if attrs, err := DecodeAttributes(nil); err != nil || len(attrs) != 0 {
+		t.Fatalf("DecodeAttributes(nil) = %#v, %v", attrs, err)
+	}
+	if props, err := DecodeEventProperties(map[string]dbus.Variant{}); err != nil || len(props) != 0 {
+		t.Fatalf("DecodeEventProperties(empty) = %#v, %v", props, err)
+	}
 }
 
 func TestWireStateSetBitmask(t *testing.T) {

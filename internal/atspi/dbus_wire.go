@@ -968,63 +968,106 @@ func ClassifyDBusError(err error) DBusErrorKind {
 	if errors.Is(err, dbus.ErrClosed) {
 		return DBusErrorServiceGone
 	}
-	if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
-		return DBusErrorUnanswered
-	}
 
-	message := strings.ToLower(err.Error())
-	for _, phrase := range []string{
-		"unknown method", "unknown interface", "not supported",
-		"no such method", "does not implement",
-	} {
-		if strings.Contains(message, phrase) {
+	message := err.Error()
+	for _, phrase := range dbusUnsupportedPhrases {
+		if containsFoldASCII(message, phrase) {
 			return DBusErrorUnsupported
 		}
 	}
-	for _, phrase := range []string{
-		"invalid signature", "invalid args", "invalid arguments",
-		"property is read-only", "property is read only",
-		"unknown property",
-	} {
-		if strings.Contains(message, phrase) {
+	for _, phrase := range dbusInvalidArgsPhrases {
+		if containsFoldASCII(message, phrase) {
 			return DBusErrorInvalidArgs
 		}
 	}
-	if strings.Contains(message, "could not be processed as object") &&
-		strings.Contains(message, "does not exist") {
+	if containsFoldASCII(message, "could not be processed as object") &&
+		containsFoldASCII(message, "does not exist") {
 		return DBusErrorObjectMissing
 	}
-	for _, phrase := range []string{
-		"unknown object", "no such object", "object does not exist",
-		"does not exist", "defunct",
-	} {
-		if strings.Contains(message, phrase) {
+	for _, phrase := range dbusObjectMissingPhrases {
+		if containsFoldASCII(message, phrase) {
 			return DBusErrorObjectMissing
 		}
 	}
-	for _, phrase := range []string{
-		"name has no owner", "service unknown", "not provided by any .service files",
-		"connection closed", "disconnected", "name owner gone",
-	} {
-		if strings.Contains(message, phrase) {
+	for _, phrase := range dbusServiceGonePhrases {
+		if containsFoldASCII(message, phrase) {
 			return DBusErrorServiceGone
 		}
 	}
-	for _, phrase := range []string{
-		"timeout", "timed out", "no reply", "did not receive a reply",
-	} {
-		if strings.Contains(message, phrase) {
+	for _, phrase := range dbusUnansweredPhrases {
+		if containsFoldASCII(message, phrase) {
 			return DBusErrorUnanswered
 		}
 	}
-	for _, phrase := range []string{
-		"malformed", "invalid cache item", "unexpected type", "invalid wire",
-	} {
-		if strings.Contains(message, phrase) {
+	for _, phrase := range dbusMalformedPhrases {
+		if containsFoldASCII(message, phrase) {
 			return DBusErrorMalformed
 		}
 	}
 	return DBusErrorOther
+}
+
+var (
+	dbusUnsupportedPhrases = []string{
+		"unknown method", "unknown interface", "not supported",
+		"no such method", "does not implement",
+	}
+	dbusInvalidArgsPhrases = []string{
+		"invalid signature", "invalid args", "invalid arguments",
+		"property is read-only", "property is read only",
+		"unknown property",
+	}
+	dbusObjectMissingPhrases = []string{
+		"unknown object", "no such object", "object does not exist",
+		"does not exist", "defunct",
+	}
+	dbusServiceGonePhrases = []string{
+		"name has no owner", "service unknown", "not provided by any .service files",
+		"connection closed", "disconnected", "name owner gone",
+	}
+	dbusUnansweredPhrases = []string{
+		"timeout", "timed out", "no reply", "did not receive a reply",
+	}
+	dbusMalformedPhrases = []string{
+		"malformed", "invalid cache item", "unexpected type", "invalid wire",
+	}
+)
+
+// containsFoldASCII reports whether lowerSubstr (which must be lowercase ASCII)
+// appears in s ignoring ASCII letter case, without allocating.
+func containsFoldASCII(s, lowerSubstr string) bool {
+	n := len(lowerSubstr)
+	if n == 0 {
+		return true
+	}
+	if len(s) < n {
+		return false
+	}
+	first := lowerSubstr[0]
+	for i := 0; i <= len(s)-n; i++ {
+		c := s[i]
+		if c >= 'A' && c <= 'Z' {
+			c += 'a' - 'A'
+		}
+		if c != first {
+			continue
+		}
+		matched := true
+		for j := 1; j < n; j++ {
+			cj := s[i+j]
+			if cj >= 'A' && cj <= 'Z' {
+				cj += 'a' - 'A'
+			}
+			if cj != lowerSubstr[j] {
+				matched = false
+				break
+			}
+		}
+		if matched {
+			return true
+		}
+	}
+	return false
 }
 
 // classifiedError preserves the original error text while making sentinel
@@ -1121,23 +1164,23 @@ func DecodeObjectReferences(raw any) ([]ATSPIObjectReference, error) {
 	case []ATSPIObjectReference:
 		return append([]ATSPIObjectReference(nil), values...), nil
 	case []any:
-		references := make([]ATSPIObjectReference, 0, len(values))
+		references := make([]ATSPIObjectReference, len(values))
 		for index, value := range values {
 			reference, err := DecodeObjectReference(value)
 			if err != nil {
 				return nil, fmt.Errorf("reference %d: %w", index, err)
 			}
-			references = append(references, reference)
+			references[index] = reference
 		}
 		return references, nil
 	case [][]any:
-		references := make([]ATSPIObjectReference, 0, len(values))
+		references := make([]ATSPIObjectReference, len(values))
 		for index, value := range values {
-			reference, err := DecodeObjectReference([]any(value))
+			reference, err := DecodeObjectReference(value)
 			if err != nil {
 				return nil, fmt.Errorf("reference %d: %w", index, err)
 			}
-			references = append(references, reference)
+			references[index] = reference
 		}
 		return references, nil
 	default:
@@ -1157,16 +1200,22 @@ func DecodeObjectReferenceValues(values []any) (ATSPIObjectReference, error) {
 // DecodeAttributes decodes an a{ss} map, preserving empty values as present.
 func DecodeAttributes(raw any) (map[string]string, error) {
 	if raw == nil {
-		return map[string]string{}, nil
+		return nil, nil
 	}
 	switch attributes := raw.(type) {
 	case map[string]string:
+		if len(attributes) == 0 {
+			return nil, nil
+		}
 		result := make(map[string]string, len(attributes))
 		for key, value := range attributes {
 			result[key] = value
 		}
 		return result, nil
 	case map[string]any:
+		if len(attributes) == 0 {
+			return nil, nil
+		}
 		result := make(map[string]string, len(attributes))
 		for key, value := range attributes {
 			text, ok := value.(string)
@@ -1190,15 +1239,22 @@ func DecodeStateSet(raw any) (ATSPIStateSet, error) {
 	case []uint32:
 		return NewATSPIStateSet(states), nil
 	case []any:
-		values := make([]uint32, 0, len(states))
+		var set ATSPIStateSet
 		for index, value := range states {
 			state, ok := value.(uint32)
 			if !ok {
 				return ATSPIStateSet{}, fmt.Errorf("%w: state %d has type %T, want uint32", ErrWireMalformed, index, value)
 			}
-			values = append(values, state)
+			if index >= len(set.words)*2 {
+				continue
+			}
+			if index%2 == 0 {
+				set.words[index/2] |= uint64(state)
+			} else {
+				set.words[index/2] |= uint64(state) << 32
+			}
 		}
-		return NewATSPIStateSet(values), nil
+		return set, nil
 	default:
 		return ATSPIStateSet{}, fmt.Errorf("%w: state set has type %T, want []uint32", ErrWireMalformed, raw)
 	}
@@ -1330,29 +1386,32 @@ func DecodeRelationSet(raw any) ([]ATSPIRelation, error) {
 	if raw == nil {
 		return []ATSPIRelation{}, nil
 	}
-	var values []any
 	switch typed := raw.(type) {
 	case []any:
-		values = typed
-	case [][]any:
-		values = make([]any, len(typed))
-		for index := range typed {
-			values[index] = typed[index]
+		relations := make([]ATSPIRelation, len(typed))
+		for index, value := range typed {
+			relation, err := DecodeRelation(value)
+			if err != nil {
+				return nil, fmt.Errorf("relation %d: %w", index, err)
+			}
+			relations[index] = relation
 		}
+		return relations, nil
+	case [][]any:
+		relations := make([]ATSPIRelation, len(typed))
+		for index, value := range typed {
+			relation, err := DecodeRelation(value)
+			if err != nil {
+				return nil, fmt.Errorf("relation %d: %w", index, err)
+			}
+			relations[index] = relation
+		}
+		return relations, nil
 	case []ATSPIRelation:
 		return append([]ATSPIRelation(nil), typed...), nil
 	default:
 		return nil, fmt.Errorf("%w: relation set has type %T, want array", ErrWireMalformed, raw)
 	}
-	relations := make([]ATSPIRelation, 0, len(values))
-	for index, value := range values {
-		relation, err := DecodeRelation(value)
-		if err != nil {
-			return nil, fmt.Errorf("relation %d: %w", index, err)
-		}
-		relations = append(relations, relation)
-	}
-	return relations, nil
 }
 
 // DecodeTextRange decodes the (sii) return values of Text boundary methods.
@@ -1423,27 +1482,30 @@ func DecodeTextSelections(raw any) ([]ATSPITextSelection, error) {
 	if raw == nil {
 		return []ATSPITextSelection{}, nil
 	}
-	var values []any
 	switch typed := raw.(type) {
 	case []any:
-		values = typed
-	case [][]any:
-		values = make([]any, len(typed))
-		for index := range typed {
-			values[index] = typed[index]
+		selections := make([]ATSPITextSelection, len(typed))
+		for index, value := range typed {
+			selection, err := DecodeTextSelection(value)
+			if err != nil {
+				return nil, fmt.Errorf("selection %d: %w", index, err)
+			}
+			selections[index] = selection
 		}
+		return selections, nil
+	case [][]any:
+		selections := make([]ATSPITextSelection, len(typed))
+		for index, value := range typed {
+			selection, err := DecodeTextSelection(value)
+			if err != nil {
+				return nil, fmt.Errorf("selection %d: %w", index, err)
+			}
+			selections[index] = selection
+		}
+		return selections, nil
 	default:
 		return nil, fmt.Errorf("%w: text selections have type %T, want array", ErrWireMalformed, raw)
 	}
-	selections := make([]ATSPITextSelection, 0, len(values))
-	for index, value := range values {
-		selection, err := DecodeTextSelection(value)
-		if err != nil {
-			return nil, fmt.Errorf("selection %d: %w", index, err)
-		}
-		selections = append(selections, selection)
-	}
-	return selections, nil
 }
 
 // DecodeTextAttributeRun decodes one a{ss}ii return of Text.GetAttributes or
@@ -1481,16 +1543,22 @@ func unwrapVariant(value any) any {
 // godbus variants into ordinary Go values.
 func DecodeEventProperties(raw any) (map[string]any, error) {
 	if raw == nil {
-		return map[string]any{}, nil
+		return nil, nil
 	}
 	switch properties := raw.(type) {
 	case map[string]any:
+		if len(properties) == 0 {
+			return nil, nil
+		}
 		result := make(map[string]any, len(properties))
 		for key, value := range properties {
 			result[key] = unwrapVariant(value)
 		}
 		return result, nil
 	case map[string]dbus.Variant:
+		if len(properties) == 0 {
+			return nil, nil
+		}
 		result := make(map[string]any, len(properties))
 		for key, value := range properties {
 			result[key] = unwrapVariant(value)
@@ -1610,13 +1678,12 @@ func DecodeEvent(interfaceName, member, sender string, path dbus.ObjectPath, bod
 		return ATSPIEvent{}, err
 	}
 	event := ATSPIEvent{
-		Interface:  interfaceName,
-		Member:     member,
-		Type:       ATSPIEventType(interfaceName, member, detail),
-		Detail1:    detail1,
-		Detail2:    detail2,
-		AnyData:    unwrapVariant(body[3]),
-		Properties: map[string]any{},
+		Interface: interfaceName,
+		Member:    member,
+		Type:      ATSPIEventType(interfaceName, member, detail),
+		Detail1:   detail1,
+		Detail2:   detail2,
+		AnyData:   unwrapVariant(body[3]),
 	}
 
 	var source ATSPIObjectReference

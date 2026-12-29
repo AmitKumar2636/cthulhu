@@ -332,6 +332,72 @@ func TestBatchCallEmpty(t *testing.T) {
 	}
 }
 
+func TestBatchCallSingleCallFastPath(t *testing.T) {
+	regularErr := errors.New("single failure")
+	t.Run("success", func(t *testing.T) {
+		caller := dbusFetchTestCaller{
+			call: func(ctx context.Context, call DBusCall) ([]any, error) {
+				if _, ok := ctx.Deadline(); !ok {
+					t.Error("expected deadline on single-call context")
+				}
+				return []any{call.Method}, nil
+			},
+		}
+		results := BatchCall(context.Background(), caller, []DBusCall{{Method: "ping"}}, 0, 0)
+		if len(results) != 1 || results[0].Err != nil || results[0].Unanswered ||
+			len(results[0].Values) != 1 || results[0].Values[0] != "ping" {
+			t.Fatalf("results = %#v", results)
+		}
+	})
+	t.Run("error", func(t *testing.T) {
+		caller := dbusFetchTestCaller{
+			call: func(ctx context.Context, call DBusCall) ([]any, error) {
+				return nil, regularErr
+			},
+		}
+		results := BatchCall(context.Background(), caller, []DBusCall{{Method: "fail"}}, 4, time.Second)
+		if len(results) != 1 || !errors.Is(results[0].Err, regularErr) || results[0].Unanswered {
+			t.Fatalf("results = %#v", results)
+		}
+	})
+	t.Run("timeout unanswered", func(t *testing.T) {
+		caller := dbusFetchTestCaller{
+			call: func(ctx context.Context, call DBusCall) ([]any, error) {
+				<-ctx.Done()
+				return nil, ctx.Err()
+			},
+		}
+		results := BatchCall(context.Background(), caller, []DBusCall{{Method: "hang"}}, 4, 25*time.Millisecond)
+		if len(results) != 1 || !results[0].Unanswered ||
+			!errors.Is(results[0].Err, ErrDBusUnanswered) ||
+			!errors.Is(results[0].Err, context.DeadlineExceeded) {
+			t.Fatalf("results = %#v", results)
+		}
+	})
+	t.Run("already canceled", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		var invoked atomic.Int64
+		caller := dbusFetchTestCaller{
+			call: func(ctx context.Context, call DBusCall) ([]any, error) {
+				invoked.Add(1)
+				return nil, nil
+			},
+		}
+		results := BatchCall(ctx, caller, []DBusCall{{Method: "skip"}}, 4, time.Second)
+		if invoked.Load() != 0 || len(results) != 1 || !results[0].Unanswered ||
+			!errors.Is(results[0].Err, context.Canceled) {
+			t.Fatalf("invoked=%d results=%#v", invoked.Load(), results)
+		}
+	})
+	t.Run("nil caller", func(t *testing.T) {
+		results := BatchCall(context.Background(), nil, []DBusCall{{Method: "nil"}}, 1, time.Second)
+		if len(results) != 1 || results[0].Err == nil || results[0].Unanswered {
+			t.Fatalf("results = %#v", results)
+		}
+	})
+}
+
 func validCacheItemTuple() []any {
 	return []any{
 		[]any{":1.42", dbus.ObjectPath("/org/a11y/atspi/accessible/root")},

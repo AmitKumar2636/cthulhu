@@ -8,8 +8,14 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"sync"
 	"time"
 	"unicode/utf8"
+)
+
+const (
+	defaultGoPrefetchWorkers = 16
+	maxGoPrefetchWorkers     = 32
 )
 
 // ErrProviderGenerationChanged indicates that an AT-SPI provider's ownership
@@ -54,6 +60,7 @@ type GoCaptureOptions struct {
 	Document          bool
 	DocumentText      bool
 	MaxNodes          int
+	PrefetchWorkers   int
 	PrepareCache      func(ctx context.Context, root ObjectID) error
 	IsChildrenSettled func(ObjectID) bool
 	RecordStage       func(stage string, id ObjectID, duration time.Duration)
@@ -71,10 +78,12 @@ type GoCaptureResult struct {
 }
 
 // GoTreeCapturer builds validated, cycle-free AccessibleTree node slices via
-// bounded iterative DFS with incremental cache reuse, a single stale-parent
-// retry, and honest partial-prefix reporting for semantic document captures.
+// bounded iterative DFS with optional bounded frontier-pipelined prefetching,
+// incremental cache reuse, a single stale-parent retry, and honest
+// partial-prefix reporting for semantic document captures.
 type GoTreeCapturer struct {
-	Fetcher GoNodeFetcher
+	Fetcher         GoNodeFetcher
+	PrefetchWorkers int
 }
 
 // NewGoTreeCapturer constructs a GoTreeCapturer backed by fetcher.
@@ -482,6 +491,199 @@ func (c *GoTreeCapturer) checkGeneration(busName string, nodeGen uint64, initial
 	return nil
 }
 
+func (c *GoTreeCapturer) effectivePrefetchWorkers(opts GoCaptureOptions) int {
+	w := opts.PrefetchWorkers
+	if w <= 0 && c != nil {
+		w = c.PrefetchWorkers
+	}
+	if w <= 0 {
+		if _, ok := c.Fetcher.(*GoSnapshotNodeFetcher); ok {
+			w = defaultGoPrefetchWorkers
+		} else {
+			return 1
+		}
+	}
+	if w > maxGoPrefetchWorkers {
+		w = maxGoPrefetchWorkers
+	}
+	if opts.MaxNodes > 0 && w > opts.MaxNodes {
+		w = opts.MaxNodes
+	}
+	if w < 1 {
+		return 1
+	}
+	return w
+}
+
+type goPrefetchResult struct {
+	data     GoNodeData
+	err      error
+	duration time.Duration
+}
+
+type goPrefetchEntry struct {
+	done chan struct{}
+	res  goPrefetchResult
+}
+
+type goPrefetchJob struct {
+	id    ObjectID
+	entry *goPrefetchEntry
+}
+
+type goFrontierPrefetcher struct {
+	ctx        context.Context
+	cancel     context.CancelFunc
+	fetcher    GoNodeFetcher
+	opts       GoCaptureOptions
+	workers    int
+	maxPending int
+	recordTime bool
+
+	entries map[ObjectID]*goPrefetchEntry
+
+	mu      sync.Mutex
+	cond    *sync.Cond
+	queue   []goPrefetchJob
+	started bool
+	closed  bool
+	wg      sync.WaitGroup
+}
+
+func newGoFrontierPrefetcher(ctx context.Context, fetcher GoNodeFetcher, opts GoCaptureOptions, workers int) *goFrontierPrefetcher {
+	pfCtx, pfCancel := context.WithCancel(ctx)
+	maxPending := workers * 4
+	if opts.MaxNodes > 0 && maxPending > opts.MaxNodes {
+		maxPending = opts.MaxNodes
+	}
+	if maxPending < workers {
+		maxPending = workers
+	}
+	pfOpts := opts
+	pfOpts.PrepareCache = nil
+	pfOpts.IsChildrenSettled = nil
+	pfOpts.RecordStage = nil
+	pf := &goFrontierPrefetcher{
+		ctx:        pfCtx,
+		cancel:     pfCancel,
+		fetcher:    fetcher,
+		opts:       pfOpts,
+		workers:    workers,
+		maxPending: maxPending,
+		recordTime: opts.RecordStage != nil,
+		entries:    make(map[ObjectID]*goPrefetchEntry, maxPending),
+	}
+	pf.cond = sync.NewCond(&pf.mu)
+	return pf
+}
+
+func (pf *goFrontierPrefetcher) has(id ObjectID) bool {
+	_, ok := pf.entries[id]
+	return ok
+}
+
+func (pf *goFrontierPrefetcher) inflightCount() int {
+	return len(pf.entries)
+}
+
+func (pf *goFrontierPrefetcher) submit(id ObjectID) bool {
+	if _, exists := pf.entries[id]; exists || len(pf.entries) >= pf.maxPending {
+		return false
+	}
+	entry := &goPrefetchEntry{done: make(chan struct{})}
+	pf.mu.Lock()
+	if pf.closed {
+		pf.mu.Unlock()
+		return false
+	}
+	if !pf.started {
+		pf.started = true
+		pf.wg.Add(pf.workers)
+		for range pf.workers {
+			go pf.runWorker()
+		}
+	}
+	pf.queue = append(pf.queue, goPrefetchJob{id: id, entry: entry})
+	pf.cond.Signal()
+	pf.mu.Unlock()
+	pf.entries[id] = entry
+	return true
+}
+
+func (pf *goFrontierPrefetcher) take(id ObjectID) (*goPrefetchEntry, bool) {
+	entry, ok := pf.entries[id]
+	if !ok {
+		return nil, false
+	}
+	delete(pf.entries, id)
+	return entry, true
+}
+
+func (pf *goFrontierPrefetcher) runWorker() {
+	defer pf.wg.Done()
+	for {
+		pf.mu.Lock()
+		for len(pf.queue) == 0 && !pf.closed {
+			pf.cond.Wait()
+		}
+		if pf.closed {
+			pf.mu.Unlock()
+			return
+		}
+		job := pf.queue[0]
+		pf.queue[0] = goPrefetchJob{}
+		pf.queue = pf.queue[1:]
+		if len(pf.queue) == 0 {
+			pf.queue = pf.queue[:0]
+		}
+		pf.mu.Unlock()
+
+		if err := pf.ctx.Err(); err != nil {
+			job.entry.res = goPrefetchResult{err: err}
+			close(job.entry.done)
+			continue
+		}
+		var started time.Time
+		if pf.recordTime {
+			started = time.Now()
+		}
+		data, err := pf.fetcher.FetchNode(pf.ctx, job.id, pf.opts)
+		var dur time.Duration
+		if pf.recordTime {
+			dur = time.Since(started)
+		}
+		job.entry.res = goPrefetchResult{
+			data:     data,
+			err:      err,
+			duration: dur,
+		}
+		close(job.entry.done)
+	}
+}
+
+func (pf *goFrontierPrefetcher) close() {
+	pf.cancel()
+	pf.mu.Lock()
+	pf.closed = true
+	pf.cond.Broadcast()
+	pf.mu.Unlock()
+	pf.wg.Wait()
+}
+
+func isLikelyDirtyNode(id ObjectID, previous map[ObjectID]GoCachedNode) bool {
+	if len(previous) == 0 {
+		return true
+	}
+	cached, hasPrev := previous[id]
+	return !hasPrev ||
+		cached.SnapshotInvalid ||
+		cached.TextInvalid ||
+		cached.GeometryInvalid ||
+		cached.ChildrenInvalid ||
+		cached.ChildrenUnavailable ||
+		cached.ChildrenTrimmed
+}
+
 func (c *GoTreeCapturer) walk(
 	ctx context.Context,
 	opts GoCaptureOptions,
@@ -492,6 +694,7 @@ func (c *GoTreeCapturer) walk(
 	reviewOnly := !opts.Document && opts.ReviewBusName != ""
 	allowPartial := opts.Document && !opts.DocumentText
 	rootGen := initialGens[opts.Root.BusName]
+	workers := c.effectivePrefetchWorkers(opts)
 
 	type pendingItem struct {
 		id          ObjectID
@@ -513,6 +716,31 @@ func (c *GoTreeCapturer) walk(
 	}
 	captured := make(map[ObjectID]GoCachedNode, initCap)
 	textBytes := 0
+
+	var pf *goFrontierPrefetcher
+	defer func() {
+		if pf != nil {
+			pf.close()
+		}
+	}()
+
+	fillPrefetch := func() {
+		if workers <= 1 || len(pending) <= 1 {
+			return
+		}
+		if pf == nil {
+			pf = newGoFrontierPrefetcher(ctx, c.Fetcher, opts, workers)
+		}
+		for i := len(pending) - 1; i >= 0 && pf.inflightCount() < pf.maxPending; i-- {
+			candID := pending[i].id
+			if pf.has(candID) {
+				continue
+			}
+			if isLikelyDirtyNode(candID, previous) {
+				pf.submit(candID)
+			}
+		}
+	}
 
 	partialResult := func(ctxErr error) (GoCaptureResult, error) {
 		if !allowPartial || len(nodes) == 0 {
@@ -564,6 +792,8 @@ func (c *GoTreeCapturer) walk(
 			return GoCaptureResult{}, err
 		}
 
+		fillPrefetch()
+
 		last := len(pending) - 1
 		item := pending[last]
 		pending = pending[:last]
@@ -594,10 +824,24 @@ func (c *GoTreeCapturer) walk(
 
 		var data GoNodeData
 		if refresh {
-			started := time.Now()
 			var err error
-			data, err = c.Fetcher.FetchNode(ctx, item.id, opts)
-			c.recordStage(opts, "fetch-node", item.id, started)
+			if pf != nil {
+				if entry, ok := pf.take(item.id); ok {
+					<-entry.done
+					if opts.RecordStage != nil {
+						opts.RecordStage("fetch-node", item.id, entry.res.duration)
+					}
+					data, err = entry.res.data, entry.res.err
+				} else {
+					started := time.Now()
+					data, err = c.Fetcher.FetchNode(ctx, item.id, opts)
+					c.recordStage(opts, "fetch-node", item.id, started)
+				}
+			} else {
+				started := time.Now()
+				data, err = c.Fetcher.FetchNode(ctx, item.id, opts)
+				c.recordStage(opts, "fetch-node", item.id, started)
+			}
 			if err != nil {
 				if ctx.Err() != nil {
 					return partialResult(ctx.Err())
@@ -631,6 +875,9 @@ func (c *GoTreeCapturer) walk(
 				return GoCaptureResult{}, err
 			}
 		} else {
+			if pf != nil {
+				pf.take(item.id)
+			}
 			// Reuse immutable cached node slices; dropEdgeFromParent and
 			// partialTreeNodes use copy-on-write and never mutate backing arrays.
 			data = cached.Node
@@ -743,11 +990,9 @@ func (c *GoTreeCapturer) walk(
 			}
 		}
 		if admitted == nil && len(rawChildren) > 0 {
-			if refresh {
-				admitted = append([]ObjectID(nil), rawChildren...)
-			} else {
-				admitted = rawChildren
-			}
+			// FetchNode returns an owned Children slice and walk only mutates
+			// Children via copy-on-write (dropEdgeFromParent / partialTreeNodes).
+			admitted = rawChildren
 		}
 
 		// Push in reverse order so the LIFO stack visits children in forward order.

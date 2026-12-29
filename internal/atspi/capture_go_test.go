@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -19,6 +20,7 @@ import (
 )
 
 type fakeGoNodeFetcher struct {
+	mu    sync.Mutex
 	nodes map[ObjectID]GoNodeData
 	errs  map[ObjectID]error
 	gen   atomic.Uint64
@@ -37,6 +39,8 @@ func newFakeGoNodeFetcher() *fakeGoNodeFetcher {
 }
 
 func (f *fakeGoNodeFetcher) put(id ObjectID, role string, children ...ObjectID) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	f.nodes[id] = GoNodeData{
 		ID:         id,
 		Generation: f.gen.Load(),
@@ -49,18 +53,23 @@ func (f *fakeGoNodeFetcher) FetchNode(ctx context.Context, id ObjectID, opts GoC
 	if err := ctx.Err(); err != nil {
 		return GoNodeData{}, err
 	}
+	f.mu.Lock()
 	f.calls[id]++
-	if f.hook != nil {
-		f.hook(id, f.calls[id])
+	callCount := f.calls[id]
+	hook := f.hook
+	errVal, hasErr := f.errs[id]
+	node, hasNode := f.nodes[id]
+	f.mu.Unlock()
+	if hook != nil {
+		hook(id, callCount)
 	}
 	if err := ctx.Err(); err != nil {
 		return GoNodeData{}, err
 	}
-	if err, ok := f.errs[id]; ok {
-		return GoNodeData{}, err
+	if hasErr {
+		return GoNodeData{}, errVal
 	}
-	node, ok := f.nodes[id]
-	if !ok {
+	if !hasNode {
 		return GoNodeData{}, ErrObjectNotFound
 	}
 	return cloneGoNodeData(node), nil
@@ -863,6 +872,356 @@ func TestGoCaptureVisibleTextLargeTerminalAndProviderErrorAndCancel(t *testing.T
 		})
 		if !errors.Is(err, context.Canceled) {
 			t.Fatalf("err = %v, want context.Canceled", err)
+		}
+	})
+}
+
+func TestGoPipelineConcurrentPrefetchAndPeakConcurrency(t *testing.T) {
+	f := newFakeGoNodeFetcher()
+	root := NewObjectID(":1.70", "/root")
+	const numChildren = 6
+	children := make([]ObjectID, numChildren)
+	for i := range numChildren {
+		children[i] = NewObjectID(":1.70", fmt.Sprintf("/c/%d", i))
+		f.put(children[i], "paragraph")
+	}
+	f.put(root, "document web", children...)
+
+	var inFlight atomic.Int32
+	var peak atomic.Int32
+	entered := make(chan struct{}, numChildren)
+	release := make(chan struct{})
+	var releaseOnce sync.Once
+
+	f.hook = func(id ObjectID, _ int) {
+		if id == root {
+			return
+		}
+		cur := inFlight.Add(1)
+		for {
+			prev := peak.Load()
+			if cur <= prev || peak.CompareAndSwap(prev, cur) {
+				break
+			}
+		}
+		entered <- struct{}{}
+		<-release
+		inFlight.Add(-1)
+	}
+
+	go func() {
+		// Wait until at least 3 children are concurrently inside FetchNode.
+		for range 3 {
+			<-entered
+		}
+		releaseOnce.Do(func() { close(release) })
+	}()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	capturer := NewGoTreeCapturer(f)
+	res, err := capturer.Capture(ctx, GoCaptureOptions{
+		Root:            root,
+		Document:        true,
+		PrefetchWorkers: 4,
+	}, nil)
+	releaseOnce.Do(func() { close(release) })
+	if err != nil {
+		t.Fatalf("Capture failed: %v", err)
+	}
+	if peak.Load() < 3 {
+		t.Fatalf("peak concurrency = %d, want >= 3", peak.Load())
+	}
+	if inFlight.Load() != 0 {
+		t.Fatalf("leaked %d in-flight FetchNode calls", inFlight.Load())
+	}
+	if len(res.Nodes) != 1+numChildren {
+		t.Fatalf("len(Nodes) = %d, want %d", len(res.Nodes), 1+numChildren)
+	}
+	if _, err := validateTree(root, res.Nodes); err != nil {
+		t.Fatalf("captured tree invalid: %v", err)
+	}
+}
+
+func TestGoPipelineDeterministicDFSOrderMatchesSequential(t *testing.T) {
+	build := func() (*fakeGoNodeFetcher, ObjectID) {
+		f := newFakeGoNodeFetcher()
+		root := NewObjectID(":1.71", "/root")
+		a := NewObjectID(":1.71", "/a")
+		b := NewObjectID(":1.71", "/b")
+		c := NewObjectID(":1.71", "/c")
+		a1 := NewObjectID(":1.71", "/a/1")
+		a2 := NewObjectID(":1.71", "/a/2")
+		b1 := NewObjectID(":1.71", "/b/1")
+		c1 := NewObjectID(":1.71", "/c/1")
+		c2 := NewObjectID(":1.71", "/c/2")
+		f.put(root, "document web", a, b, c)
+		f.put(a, "section", a1, a2)
+		f.put(b, "section", b1)
+		f.put(c, "section", c1, c2)
+		f.put(a1, "paragraph")
+		f.put(a2, "paragraph")
+		f.put(b1, "paragraph")
+		f.put(c1, "paragraph")
+		f.put(c2, "paragraph")
+		return f, root
+	}
+
+	seqFetcher, root := build()
+	seqRes, err := NewGoTreeCapturer(seqFetcher).Capture(context.Background(), GoCaptureOptions{
+		Root:            root,
+		Document:        true,
+		PrefetchWorkers: 1,
+	}, nil)
+	if err != nil {
+		t.Fatalf("sequential capture failed: %v", err)
+	}
+
+	parFetcher, _ := build()
+	parFetcher.hook = func(id ObjectID, _ int) {
+		// Delay earlier siblings longer so workers complete out of DFS order.
+		if strings.HasPrefix(id.Path, "/a") {
+			time.Sleep(15 * time.Millisecond)
+		} else if strings.HasPrefix(id.Path, "/b") {
+			time.Sleep(5 * time.Millisecond)
+		}
+	}
+	parRes, err := NewGoTreeCapturer(parFetcher).Capture(context.Background(), GoCaptureOptions{
+		Root:            root,
+		Document:        true,
+		PrefetchWorkers: 8,
+	}, nil)
+	if err != nil {
+		t.Fatalf("pipelined capture failed: %v", err)
+	}
+
+	if len(parRes.Nodes) != len(seqRes.Nodes) {
+		t.Fatalf("len(par) = %d, len(seq) = %d", len(parRes.Nodes), len(seqRes.Nodes))
+	}
+	for i := range seqRes.Nodes {
+		if parRes.Nodes[i].Snapshot.ID() != seqRes.Nodes[i].Snapshot.ID() {
+			t.Fatalf("node[%d] = %v, want %v", i, parRes.Nodes[i].Snapshot.ID(), seqRes.Nodes[i].Snapshot.ID())
+		}
+		if !slices.Equal(parRes.Nodes[i].Children, seqRes.Nodes[i].Children) {
+			t.Fatalf("node[%d] children = %v, want %v", i, parRes.Nodes[i].Children, seqRes.Nodes[i].Children)
+		}
+	}
+	if _, err := validateTree(root, parRes.Nodes); err != nil {
+		t.Fatalf("pipelined tree invalid: %v", err)
+	}
+}
+
+func TestGoPipelineCancelGenerationAndRetiredDrainWorkers(t *testing.T) {
+	t.Run("generation change drains workers", func(t *testing.T) {
+		f := newFakeGoNodeFetcher()
+		root := NewObjectID(":1.72", "/root")
+		children := make([]ObjectID, 8)
+		for i := range children {
+			children[i] = NewObjectID(":1.72", fmt.Sprintf("/c/%d", i))
+			f.put(children[i], "paragraph")
+		}
+		f.put(root, "document web", children...)
+
+		var active atomic.Int32
+		f.hook = func(id ObjectID, _ int) {
+			active.Add(1)
+			defer active.Add(-1)
+			if id == children[0] {
+				f.gen.Store(2)
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+
+		_, err := NewGoTreeCapturer(f).Capture(context.Background(), GoCaptureOptions{
+			Root:            root,
+			Document:        true,
+			PrefetchWorkers: 4,
+		}, nil)
+		if !errors.Is(err, ErrProviderGenerationChanged) {
+			t.Fatalf("err = %v, want ErrProviderGenerationChanged", err)
+		}
+		if active.Load() != 0 {
+			t.Fatalf("active workers after return = %d, want 0", active.Load())
+		}
+	})
+
+	t.Run("document retired root returns ErrDocumentRetired", func(t *testing.T) {
+		f := newFakeGoNodeFetcher()
+		root := NewObjectID(":1.73", "/root")
+		f.nodes[root] = GoNodeData{
+			ID:         root,
+			Generation: 1,
+			Snapshot:   Snapshot{BusName: root.BusName, Path: root.Path, Role: "document web", Defunct: true},
+		}
+		_, err := NewGoTreeCapturer(f).Capture(context.Background(), GoCaptureOptions{
+			Root:            root,
+			Document:        true,
+			PrefetchWorkers: 8,
+		}, nil)
+		if !errors.Is(err, ErrDocumentRetired) {
+			t.Fatalf("err = %v, want ErrDocumentRetired", err)
+		}
+	})
+
+	t.Run("context cancel drains workers cleanly", func(t *testing.T) {
+		f := newFakeGoNodeFetcher()
+		root := NewObjectID(":1.74", "/root")
+		children := make([]ObjectID, 8)
+		for i := range children {
+			children[i] = NewObjectID(":1.74", fmt.Sprintf("/c/%d", i))
+			f.put(children[i], "paragraph")
+		}
+		f.put(root, "document web", children...)
+
+		ctx, cancel := context.WithCancel(context.Background())
+		var active atomic.Int32
+		f.hook = func(id ObjectID, _ int) {
+			active.Add(1)
+			defer active.Add(-1)
+			if id == children[1] {
+				cancel()
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+
+		_, err := NewGoTreeCapturer(f).Capture(ctx, GoCaptureOptions{
+			Root:            root,
+			Document:        true,
+			DocumentText:    true,
+			PrefetchWorkers: 4,
+		}, nil)
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("err = %v, want context.Canceled", err)
+		}
+		if active.Load() != 0 {
+			t.Fatalf("active workers after cancel = %d, want 0", active.Load())
+		}
+	})
+}
+
+func TestGoPipelineCycleGuardPartialAndStaleRetry(t *testing.T) {
+	t.Run("cycle guard first-edge-wins under prefetch", func(t *testing.T) {
+		f := newFakeGoNodeFetcher()
+		root := NewObjectID(":1.75", "/root")
+		a := NewObjectID(":1.75", "/a")
+		b := NewObjectID(":1.75", "/b")
+		shared := NewObjectID(":1.75", "/shared")
+
+		f.put(root, "document web", a, b, root)
+		f.put(a, "section", shared)
+		f.put(b, "section", shared, a)
+		f.put(shared, "paragraph")
+
+		res, err := NewGoTreeCapturer(f).Capture(context.Background(), GoCaptureOptions{
+			Root:            root,
+			Document:        true,
+			PrefetchWorkers: 8,
+		}, nil)
+		if err != nil {
+			t.Fatalf("Capture failed: %v", err)
+		}
+		if _, err := validateTree(root, res.Nodes); err != nil {
+			t.Fatalf("captured tree invalid: %v", err)
+		}
+		byID := make(map[ObjectID]TreeNode, len(res.Nodes))
+		for _, n := range res.Nodes {
+			byID[n.Snapshot.ID()] = n
+		}
+		if !slices.Equal(byID[a].Children, []ObjectID{shared}) {
+			t.Fatalf("a children = %v, want [%v]", byID[a].Children, shared)
+		}
+		if len(byID[b].Children) != 0 {
+			t.Fatalf("b children = %v, want empty", byID[b].Children)
+		}
+	})
+
+	t.Run("semantic document partial prefix under prefetch", func(t *testing.T) {
+		f := newFakeGoNodeFetcher()
+		root := NewObjectID(":1.76", "/root")
+		c1 := NewObjectID(":1.76", "/c1")
+		c2 := NewObjectID(":1.76", "/c2")
+		f.put(root, "document web", c1, c2)
+		f.put(c1, "paragraph")
+		f.put(c2, "paragraph")
+
+		ctx, cancel := context.WithCancel(context.Background())
+		f.hook = func(id ObjectID, _ int) {
+			if id == c1 {
+				cancel()
+			}
+		}
+		res, err := NewGoTreeCapturer(f).Capture(ctx, GoCaptureOptions{
+			Root:            root,
+			Document:        true,
+			DocumentText:    false,
+			PrefetchWorkers: 4,
+		}, nil)
+		if err != nil {
+			t.Fatalf("expected partial prefix, got err: %v", err)
+		}
+		if !res.Partial {
+			t.Fatalf("expected Partial=true")
+		}
+		if _, err := validateTree(root, res.Nodes); err != nil {
+			t.Fatalf("partial tree invalid: %v", err)
+		}
+	})
+
+	t.Run("stale parent single retry under prefetch", func(t *testing.T) {
+		f := newFakeGoNodeFetcher()
+		root := NewObjectID(":1.77", "/root")
+		parent := NewObjectID(":1.77", "/parent")
+		oldChild := NewObjectID(":1.77", "/old")
+		newChild := NewObjectID(":1.77", "/new")
+
+		f.put(root, "document web", parent)
+		f.put(parent, "section", oldChild)
+		f.put(oldChild, "paragraph")
+
+		capturer := NewGoTreeCapturer(f)
+		first, err := capturer.Capture(context.Background(), GoCaptureOptions{
+			Root:            root,
+			Document:        true,
+			PrefetchWorkers: 4,
+		}, nil)
+		if err != nil {
+			t.Fatalf("first capture failed: %v", err)
+		}
+
+		f.put(parent, "section", newChild)
+		f.put(newChild, "paragraph")
+		f.mu.Lock()
+		f.nodes[oldChild] = GoNodeData{
+			ID:         oldChild,
+			Generation: f.gen.Load(),
+			Snapshot:   Snapshot{BusName: oldChild.BusName, Path: oldChild.Path, Role: "paragraph", Defunct: true},
+		}
+		f.mu.Unlock()
+		prev := first.Cached
+		stale := prev[oldChild]
+		stale.SnapshotInvalid = true
+		prev[oldChild] = stale
+
+		f.mu.Lock()
+		clear(f.calls)
+		f.mu.Unlock()
+
+		res, err := capturer.Capture(context.Background(), GoCaptureOptions{
+			Root:            root,
+			Document:        true,
+			PrefetchWorkers: 4,
+		}, prev)
+		if err != nil {
+			t.Fatalf("retry capture failed: %v", err)
+		}
+		if !res.Retried || !slices.Equal(res.StaleParents, []ObjectID{parent}) {
+			t.Fatalf("Retried=%v StaleParents=%v, want true [%v]", res.Retried, res.StaleParents, parent)
+		}
+		if _, ok := res.Cached[newChild]; !ok {
+			t.Fatalf("missing replacement child %v", newChild)
+		}
+		if _, err := validateTree(root, res.Nodes); err != nil {
+			t.Fatalf("retried tree invalid: %v", err)
 		}
 	})
 }

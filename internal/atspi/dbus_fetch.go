@@ -115,6 +115,10 @@ func BatchCall(ctx context.Context, caller DBusCaller, calls []DBusCall, inFligh
 	if timeout <= 0 {
 		timeout = DefaultDBusCallTimeout
 	}
+	if len(calls) == 1 {
+		results[0] = invokeDBusCall(ctx, caller, calls[0], timeout)
+		return results
+	}
 	limit := NormalizeBatchInFlight(inFlight)
 	if limit > len(calls) {
 		limit = len(calls)
@@ -178,13 +182,13 @@ func DecodeCacheItems(raw []any) ([]CacheItem, error) {
 			entries = inner
 		}
 	}
-	items := make([]CacheItem, 0, len(entries))
+	items := make([]CacheItem, len(entries))
 	for index, entry := range entries {
 		item, err := decodeCacheItem(entry)
 		if err != nil {
 			return nil, fmt.Errorf("%w: item %d: %w", ErrInvalidCacheItem, index, err)
 		}
-		items = append(items, item)
+		items[index] = item
 	}
 	return items, nil
 }
@@ -280,23 +284,23 @@ func decodeCacheItem(raw any) (CacheItem, error) {
 func decodeDBusObjRefSlice(raw any) ([]DBusObjRef, error) {
 	switch entries := raw.(type) {
 	case []any:
-		refs := make([]DBusObjRef, 0, len(entries))
+		refs := make([]DBusObjRef, len(entries))
 		for index, entry := range entries {
 			ref, err := decodeDBusObjRef(entry)
 			if err != nil {
 				return nil, fmt.Errorf("child %d: %w", index, err)
 			}
-			refs = append(refs, ref)
+			refs[index] = ref
 		}
 		return refs, nil
 	case [][]any:
-		refs := make([]DBusObjRef, 0, len(entries))
+		refs := make([]DBusObjRef, len(entries))
 		for index, entry := range entries {
 			ref, err := decodeDBusObjRef(entry)
 			if err != nil {
 				return nil, fmt.Errorf("child %d: %w", index, err)
 			}
-			refs = append(refs, ref)
+			refs[index] = ref
 		}
 		return refs, nil
 	default:
@@ -346,11 +350,15 @@ func FetchCacheItems(ctx context.Context, conn *dbus.Conn, busName string) ([]Ca
 	case []any:
 		return DecodeCacheItems(raw)
 	case [][]any:
-		entries := make([]any, len(raw))
+		items := make([]CacheItem, len(raw))
 		for index := range raw {
-			entries[index] = raw[index]
+			item, err := decodeCacheItem(raw[index])
+			if err != nil {
+				return nil, fmt.Errorf("%w: item %d: %w", ErrInvalidCacheItem, index, err)
+			}
+			items[index] = item
 		}
-		return DecodeCacheItems(entries)
+		return items, nil
 	default:
 		return nil, fmt.Errorf("%w: GetItems result has type %T", ErrInvalidCacheItem, values[0])
 	}

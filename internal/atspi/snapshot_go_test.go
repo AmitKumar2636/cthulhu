@@ -981,3 +981,139 @@ func TestGoSnapshotApplicationMetadataCached(t *testing.T) {
 		t.Fatalf("negative-cached ToolkitName calls = %d, want 1", got)
 	}
 }
+
+func TestGoSnapshotConcurrentFetch(t *testing.T) {
+	const workers = 16
+	bus := ":1.90"
+	appObj := NewObjectID(bus, "/org/a11y/atspi/accessible/app")
+
+	caller := &snapshotFakeCaller{
+		handle: func(ctx context.Context, call DBusCall) ([]any, error) {
+			switch call.Method {
+			case ATSPIAccessibleGetApplication:
+				return []any{[]any{appObj.BusName, dbus.ObjectPath(appObj.Path)}}, nil
+			case dbusPropertiesGetMethod:
+				iface, _ := call.Args[0].(string)
+				prop, _ := call.Args[1].(string)
+				if string(call.Path) == appObj.Path {
+					switch {
+					case iface == ATSPIAccessibleIface && prop == "Name":
+						return []any{dbus.MakeVariant("Firefox")}, nil
+					case iface == ATSPIApplicationIface && prop == "ToolkitName":
+						return []any{dbus.MakeVariant("Gecko")}, nil
+					case iface == ATSPIApplicationIface && prop == "Version":
+						return []any{dbus.MakeVariant("130.0")}, nil
+					}
+				}
+				if iface == ATSPIAccessibleIface {
+					switch prop {
+					case "Name":
+						return []any{dbus.MakeVariant(string(call.Path))}, nil
+					case "Description":
+						return []any{dbus.MakeVariant("")}, nil
+					case "ChildCount":
+						return []any{dbus.MakeVariant(int32(0))}, nil
+					case "Parent":
+						return []any{dbus.MakeVariant([]any{bus, dbus.ObjectPath(ATSPIRootPath)})}, nil
+					}
+				}
+				if iface == ATSPIActionIface && prop == "NActions" {
+					// Exercises pooled DBusCall slice in fetchFollowUp (> 4 actions).
+					return []any{dbus.MakeVariant(int32(6))}, nil
+				}
+			case ATSPIAccessibleGetRole:
+				return []any{ATSPIRoleButton}, nil
+			case ATSPIAccessibleGetRoleName:
+				return []any{"button"}, nil
+			case ATSPIAccessibleGetState:
+				return []any{encodeTestStateWords(ATSPIStateVisible, ATSPIStateSensitive, ATSPIStateFocusable)}, nil
+			case ATSPIAccessibleGetAttributes:
+				return []any{map[string]string{}}, nil
+			case ATSPIAccessibleGetInterfaces:
+				return []any{[]string{ATSPIAccessibleIface, ATSPIActionIface}}, nil
+			case ATSPIAccessibleGetChildren:
+				return []any{[]any{}}, nil
+			case atspiActionGetNameMethod:
+				if idx, ok := call.Args[0].(int32); ok && idx == 5 {
+					return []any{"click"}, nil
+				}
+				return []any{"noop"}, nil
+			}
+			return nil, dbus.Error{Name: "org.freedesktop.DBus.Error.UnknownMethod"}
+		},
+	}
+
+	fetcher, reg := newSnapshotTestFetcher(t, caller)
+	reg.ApplyNameOwnerChanged(bus, "", bus)
+
+	// Wave 1: 16 goroutines concurrently fetch distinct nodes on a cold appCache.
+	runWave := func(prefix string) {
+		t.Helper()
+		start := make(chan struct{})
+		errCh := make(chan error, workers)
+		var wg sync.WaitGroup
+		wg.Add(workers)
+		for i := 0; i < workers; i++ {
+			go func(idx int) {
+				defer wg.Done()
+				<-start
+				id := NewObjectID(bus, fmt.Sprintf("/org/a11y/atspi/accessible/%s_%d", prefix, idx))
+				res, err := fetcher.FetchNode(context.Background(), id, GoSnapshotOptions{
+					IncludeActions: true,
+				})
+				if err != nil {
+					errCh <- fmt.Errorf("worker %d: %w", idx, err)
+					return
+				}
+				if res.Generation != 1 {
+					errCh <- fmt.Errorf("worker %d: generation = %d, want 1", idx, res.Generation)
+					return
+				}
+				if res.Snapshot.Name != id.Path {
+					errCh <- fmt.Errorf("worker %d: Name = %q, want %q", idx, res.Snapshot.Name, id.Path)
+					return
+				}
+				if res.Snapshot.Role != "button" {
+					errCh <- fmt.Errorf("worker %d: Role = %q, want button", idx, res.Snapshot.Role)
+					return
+				}
+				if !res.Snapshot.SupportsClick {
+					errCh <- fmt.Errorf("worker %d: expected SupportsClick=true", idx)
+					return
+				}
+				if res.Snapshot.ApplicationName != "Firefox" || res.Snapshot.ToolkitName != "Gecko" || res.ApplicationVersion != "130.0" {
+					errCh <- fmt.Errorf("worker %d: unexpected app metadata name=%q toolkit=%q ver=%q",
+						idx, res.Snapshot.ApplicationName, res.Snapshot.ToolkitName, res.ApplicationVersion)
+					return
+				}
+				if len(res.Children) != 0 || res.Children != nil {
+					errCh <- fmt.Errorf("worker %d: expected nil Children for empty node, got %#v", idx, res.Children)
+					return
+				}
+			}(i)
+		}
+		close(start)
+		wg.Wait()
+		close(errCh)
+		for err := range errCh {
+			t.Error(err)
+		}
+	}
+
+	runWave("cold")
+	coldGetAppCalls := caller.countMethod(ATSPIAccessibleGetApplication, "")
+	coldToolkitCalls := caller.countMethod(dbusPropertiesGetMethod, "ToolkitName")
+	if coldGetAppCalls == 0 {
+		t.Fatalf("expected at least 1 GetApplication call on cold wave, got 0")
+	}
+
+	// Wave 2: 16 goroutines concurrently fetch with a warm appCache; must hit
+	// cache with zero additional GetApplication or ToolkitName calls.
+	runWave("warm")
+	if got := caller.countMethod(ATSPIAccessibleGetApplication, ""); got != coldGetAppCalls {
+		t.Fatalf("warm wave made extra GetApplication calls: got %d, want %d", got, coldGetAppCalls)
+	}
+	if got := caller.countMethod(dbusPropertiesGetMethod, "ToolkitName"); got != coldToolkitCalls {
+		t.Fatalf("warm wave made extra ToolkitName calls: got %d, want %d", got, coldToolkitCalls)
+	}
+}

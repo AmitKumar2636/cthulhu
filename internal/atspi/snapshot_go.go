@@ -29,7 +29,39 @@ const (
 	maxSnapshotActionInspectCount = 64
 	maxSnapshotAnchorChildInspect = 16
 	maxSnapshotChildActionInspect = 16
+	maxPooledDBusCallsCap         = 256
 )
+
+var dbusCallSlicePool = sync.Pool{
+	New: func() any {
+		s := make([]DBusCall, 0, 16)
+		return &s
+	},
+}
+
+func acquireDBusCalls(minCap int) *[]DBusCall {
+	p := dbusCallSlicePool.Get().(*[]DBusCall)
+	s := (*p)[:0]
+	if cap(s) < minCap {
+		s = make([]DBusCall, 0, minCap)
+	}
+	*p = s
+	return p
+}
+
+func releaseDBusCalls(p *[]DBusCall) {
+	if p == nil {
+		return
+	}
+	s := *p
+	clear(s[:len(s)])
+	if cap(s) > maxPooledDBusCallsCap {
+		*p = nil
+		return
+	}
+	*p = s[:0]
+	dbusCallSlicePool.Put(p)
+}
 
 // ErrSnapshotGenerationMismatch reports that a provider's bus owner changed
 // before or during a Go snapshot capture.
@@ -399,7 +431,7 @@ func (fetcher *GoSnapshotFetcher) FetchNode(ctx context.Context, id ObjectID, op
 			switch kind {
 			case combAttributes:
 				if len(res.Values) == 1 {
-					if decoded, decErr := DecodeAttributes(res.Values[0]); decErr == nil {
+					if decoded, decErr := decodeAttributesReadOnly(res.Values[0]); decErr == nil {
 						attributes = decoded
 					}
 				}
@@ -520,20 +552,17 @@ func (fetcher *GoSnapshotFetcher) FetchNode(ctx context.Context, id ObjectID, op
 		coreInterfaces
 		coreChildren
 	)
-	type coreReq struct {
-		kind coreKind
-		call DBusCall
-	}
-	var coreReqs []coreReq
+	var coreKindsBuf [10]coreKind
+	var coreCallsBuf [10]DBusCall
+	coreKinds := coreKindsBuf[:0]
+	coreCalls := coreCallsBuf[:0]
 	addCore := func(kind coreKind, method string, args ...any) {
-		coreReqs = append(coreReqs, coreReq{
-			kind: kind,
-			call: DBusCall{
-				BusName: id.BusName,
-				Path:    path,
-				Method:  method,
-				Args:    args,
-			},
+		coreKinds = append(coreKinds, kind)
+		coreCalls = append(coreCalls, DBusCall{
+			BusName: id.BusName,
+			Path:    path,
+			Method:  method,
+			Args:    args,
 		})
 	}
 
@@ -564,11 +593,6 @@ func (fetcher *GoSnapshotFetcher) FetchNode(ctx context.Context, id ObjectID, op
 		addCore(coreChildren, ATSPIAccessibleGetChildren)
 	}
 
-	coreCalls := make([]DBusCall, len(coreReqs))
-	for i, req := range coreReqs {
-		coreCalls[i] = req.call
-	}
-
 	coreResults, err := fetcher.batch(ctx, id.BusName, coreCalls, &result, opts.ExpectedGeneration)
 	if err != nil {
 		return result, err
@@ -582,7 +606,7 @@ func (fetcher *GoSnapshotFetcher) FetchNode(ctx context.Context, id ObjectID, op
 		serviceGone  error
 	)
 
-	for i, req := range coreReqs {
+	for i, reqKind := range coreKinds {
 		res := coreResults[i]
 		if res.Err != nil {
 			kind := ClassifyDBusError(res.Err)
@@ -591,12 +615,12 @@ func (fetcher *GoSnapshotFetcher) FetchNode(ctx context.Context, id ObjectID, op
 			} else if kind == DBusErrorServiceGone {
 				serviceGone = WrapDBusError(res.Err)
 			}
-			if req.kind == coreChildren {
+			if reqKind == coreChildren {
 				result.ChildrenUnavailable = true
 			}
 			continue
 		}
-		switch req.kind {
+		switch reqKind {
 		case coreName:
 			if v, ok := decodeStringProperty(res.Values); ok {
 				result.Snapshot.Name = fetcher.sanitizeField(v)
@@ -633,25 +657,32 @@ func (fetcher *GoSnapshotFetcher) FetchNode(ctx context.Context, id ObjectID, op
 			}
 		case coreAttributes:
 			if len(res.Values) == 1 {
-				if decoded, err := DecodeAttributes(res.Values[0]); err == nil {
+				if decoded, err := decodeAttributesReadOnly(res.Values[0]); err == nil {
 					attributes = decoded
 				}
 			}
 		case coreInterfaces:
-			if decoded, ok := decodeStringSliceReply(res.Values); ok {
-				result.Interfaces = normalizeInterfaceList(decoded)
+			if normalized, ok := normalizeInterfaceReply(res.Values); ok {
+				result.Interfaces = normalized
 				hasInterfaces = true
 			}
 		case coreChildren:
 			if len(res.Values) == 1 {
+				if isEmptySliceReply(res.Values[0]) {
+					continue
+				}
 				if refs, err := DecodeObjectReferences(res.Values[0]); err == nil {
-					children := make([]ObjectID, 0, len(refs))
-					for _, ref := range refs {
-						if ref.Valid() {
-							children = append(children, ref.ObjectID())
+					if len(refs) > 0 {
+						children := make([]ObjectID, 0, len(refs))
+						for _, ref := range refs {
+							if ref.Valid() {
+								children = append(children, ref.ObjectID())
+							}
+						}
+						if len(children) > 0 {
+							result.Children = children
 						}
 					}
-					result.Children = children
 				} else {
 					result.ChildrenUnavailable = true
 				}
@@ -740,20 +771,17 @@ func (fetcher *GoSnapshotFetcher) FetchNode(ctx context.Context, id ObjectID, op
 		optTableCols
 		optTableCellSpan
 	)
-	type optReq struct {
-		kind optKind
-		call DBusCall
-	}
-	var optReqs []optReq
+	var optKindsBuf [11]optKind
+	var optCallsBuf [11]DBusCall
+	optKinds := optKindsBuf[:0]
+	optCalls := optCallsBuf[:0]
 	addOpt := func(kind optKind, method string, args ...any) {
-		optReqs = append(optReqs, optReq{
-			kind: kind,
-			call: DBusCall{
-				BusName: id.BusName,
-				Path:    path,
-				Method:  method,
-				Args:    args,
-			},
+		optKinds = append(optKinds, kind)
+		optCalls = append(optCalls, DBusCall{
+			BusName: id.BusName,
+			Path:    path,
+			Method:  method,
+			Args:    args,
 		})
 	}
 
@@ -781,11 +809,7 @@ func (fetcher *GoSnapshotFetcher) FetchNode(ctx context.Context, id ObjectID, op
 		addOpt(optTableCellSpan, atspiTableCellRowColSpanMeth)
 	}
 
-	if len(optReqs) > 0 {
-		optCalls := make([]DBusCall, len(optReqs))
-		for i, req := range optReqs {
-			optCalls[i] = req.call
-		}
+	if len(optCalls) > 0 {
 		optResults, err := fetcher.batch(ctx, id.BusName, optCalls, &result, result.Generation)
 		if err != nil {
 			return result, err
@@ -807,14 +831,14 @@ func (fetcher *GoSnapshotFetcher) FetchNode(ctx context.Context, id ObjectID, op
 			tableColRead bool
 		)
 
-		for i, req := range optReqs {
+		for i, reqKind := range optKinds {
 			res := optResults[i]
 			if res.Err != nil {
 				// InvalidArgs / UnknownProperty are per-call misses; never poison
 				// the interface capability for them.
 				continue
 			}
-			switch req.kind {
+			switch reqKind {
 			case optExtents:
 				if rect, err := DecodeExtentsValues(res.Values); err == nil && rect.Valid() {
 					result.Bounds = rect.Rectangle()
@@ -939,6 +963,22 @@ func (fetcher *GoSnapshotFetcher) fetchFollowUp(ctx context.Context, id ObjectID
 		actionStart = -1
 		actionLimit int
 	)
+	needed := 0
+	if followUpText {
+		needed++
+	}
+	if followUpActions {
+		actionLimit = int(actionCount)
+		if actionLimit > maxSnapshotActionInspectCount {
+			actionLimit = maxSnapshotActionInspectCount
+		}
+		needed += actionLimit
+	}
+	if needed > len(callsBuf) {
+		pooled := acquireDBusCalls(needed)
+		defer releaseDBusCalls(pooled)
+		followCalls = (*pooled)[:0]
+	}
 	if followUpText {
 		textCallIdx = len(followCalls)
 		followCalls = append(followCalls, DBusCall{
@@ -949,10 +989,6 @@ func (fetcher *GoSnapshotFetcher) fetchFollowUp(ctx context.Context, id ObjectID
 		})
 	}
 	if followUpActions {
-		actionLimit = int(actionCount)
-		if actionLimit > maxSnapshotActionInspectCount {
-			actionLimit = maxSnapshotActionInspectCount
-		}
 		actionStart = len(followCalls)
 		for i := 0; i < actionLimit; i++ {
 			followCalls = append(followCalls, DBusCall{
@@ -1056,12 +1092,13 @@ func (fetcher *GoSnapshotFetcher) populateApplicationMetadata(ctx context.Contex
 	transientFailure := false
 
 	if id.Path != ATSPIRootPath {
-		getAppCalls := []DBusCall{{
+		var getAppCallBuf [1]DBusCall
+		getAppCallBuf[0] = DBusCall{
 			BusName: id.BusName,
 			Path:    dbus.ObjectPath(id.Path),
 			Method:  ATSPIAccessibleGetApplication,
-		}}
-		appRefResults, err := fetcher.batch(ctx, id.BusName, getAppCalls, result, result.Generation)
+		}
+		appRefResults, err := fetcher.batch(ctx, id.BusName, getAppCallBuf[:], result, result.Generation)
 		if err != nil {
 			if errors.Is(err, ErrSnapshotGenerationMismatch) || ctx.Err() != nil {
 				return err
@@ -1088,21 +1125,18 @@ func (fetcher *GoSnapshotFetcher) populateApplicationMetadata(ctx context.Contex
 		appPropToolkitName
 		appPropVersion
 	)
-	type appPropReq struct {
-		kind appPropKind
-		call DBusCall
-	}
 	appPath := dbus.ObjectPath(appObj.Path)
-	var reqs []appPropReq
+	var kindsBuf [3]appPropKind
+	var callsBuf [3]DBusCall
+	kinds := kindsBuf[:0]
+	calls := callsBuf[:0]
 	addReq := func(kind appPropKind, iface, prop string) {
-		reqs = append(reqs, appPropReq{
-			kind: kind,
-			call: DBusCall{
-				BusName: id.BusName,
-				Path:    appPath,
-				Method:  dbusPropertiesGetMethod,
-				Args:    []any{iface, prop},
-			},
+		kinds = append(kinds, kind)
+		calls = append(calls, DBusCall{
+			BusName: id.BusName,
+			Path:    appPath,
+			Method:  dbusPropertiesGetMethod,
+			Args:    []any{iface, prop},
 		})
 	}
 
@@ -1115,11 +1149,6 @@ func (fetcher *GoSnapshotFetcher) populateApplicationMetadata(ctx context.Contex
 	addReq(appPropToolkitName, ATSPIApplicationIface, "ToolkitName")
 	addReq(appPropVersion, ATSPIApplicationIface, "Version")
 
-	calls := make([]DBusCall, len(reqs))
-	for i, req := range reqs {
-		calls[i] = req.call
-	}
-
 	propResults, err := fetcher.batch(ctx, id.BusName, calls, result, result.Generation)
 	if err != nil {
 		if errors.Is(err, ErrSnapshotGenerationMismatch) || ctx.Err() != nil {
@@ -1128,7 +1157,7 @@ func (fetcher *GoSnapshotFetcher) populateApplicationMetadata(ctx context.Contex
 		return nil
 	}
 
-	for i, req := range reqs {
+	for i, reqKind := range kinds {
 		res := propResults[i]
 		if res.Err != nil {
 			kind := ClassifyDBusError(res.Err)
@@ -1141,7 +1170,7 @@ func (fetcher *GoSnapshotFetcher) populateApplicationMetadata(ctx context.Contex
 		if !ok {
 			continue
 		}
-		switch req.kind {
+		switch reqKind {
 		case appPropName:
 			meta.ApplicationName = val
 		case appPropToolkitName:
@@ -1181,9 +1210,11 @@ func (fetcher *GoSnapshotFetcher) populateApplicationMetadata(ctx context.Contex
 		if fetcher.appCache == nil {
 			fetcher.appCache = make(map[string]cachedAppMetadata)
 		}
-		fetcher.appCache[id.BusName] = cachedAppMetadata{
-			generation: result.Generation,
-			meta:       meta,
+		if prev, ok := fetcher.appCache[id.BusName]; !ok || result.Generation >= prev.generation {
+			fetcher.appCache[id.BusName] = cachedAppMetadata{
+				generation: result.Generation,
+				meta:       meta,
+			}
 		}
 		fetcher.appMu.Unlock()
 	}
@@ -1200,7 +1231,12 @@ func (fetcher *GoSnapshotFetcher) anchorHasClickLabel(ctx context.Context, busNa
 	if limit > maxSnapshotAnchorChildInspect {
 		limit = maxSnapshotAnchorChildInspect
 	}
-	var calls []DBusCall
+	if limit == 0 {
+		return false, nil
+	}
+	callsPooled := acquireDBusCalls(limit * 3)
+	defer releaseDBusCalls(callsPooled)
+	calls := (*callsPooled)[:0]
 	for i := 0; i < limit; i++ {
 		childPath := dbus.ObjectPath(children[i].Path)
 		calls = append(calls,
@@ -1213,10 +1249,13 @@ func (fetcher *GoSnapshotFetcher) anchorHasClickLabel(ctx context.Context, busNa
 	if err != nil {
 		return false, err
 	}
-	var candidates []struct {
+	type anchorClickCandidate struct {
 		id    ObjectID
 		count int
 	}
+	var candBuf [maxSnapshotAnchorChildInspect]anchorClickCandidate
+	candidates := candBuf[:0]
+	totalNameCalls := 0
 	for i := 0; i < limit; i++ {
 		base := i * 3
 		roleRes, stateRes, actRes := results[base], results[base+1], results[base+2]
@@ -1242,15 +1281,15 @@ func (fetcher *GoSnapshotFetcher) anchorHasClickLabel(ctx context.Context, busNa
 		if n > maxSnapshotChildActionInspect {
 			n = maxSnapshotChildActionInspect
 		}
-		candidates = append(candidates, struct {
-			id    ObjectID
-			count int
-		}{id: children[i], count: n})
+		candidates = append(candidates, anchorClickCandidate{id: children[i], count: n})
+		totalNameCalls += n
 	}
 	if len(candidates) == 0 {
 		return false, nil
 	}
-	var nameCalls []DBusCall
+	nameCallsPooled := acquireDBusCalls(totalNameCalls)
+	defer releaseDBusCalls(nameCallsPooled)
+	nameCalls := (*nameCallsPooled)[:0]
 	for _, c := range candidates {
 		childPath := dbus.ObjectPath(c.id.Path)
 		for a := 0; a < c.count; a++ {
@@ -1549,14 +1588,89 @@ func decodeFloat64Property(values []any) (float64, bool) {
 	}
 }
 
+func decodeAttributesReadOnly(raw any) (map[string]string, error) {
+	if raw == nil {
+		return nil, nil
+	}
+	switch attrs := raw.(type) {
+	case map[string]string:
+		if len(attrs) == 0 {
+			return nil, nil
+		}
+		return attrs, nil
+	case map[string]any:
+		if len(attrs) == 0 {
+			return nil, nil
+		}
+		return DecodeAttributes(raw)
+	default:
+		return DecodeAttributes(raw)
+	}
+}
+
+func isEmptySliceReply(raw any) bool {
+	switch list := raw.(type) {
+	case nil:
+		return true
+	case []any:
+		return len(list) == 0
+	case [][]any:
+		return len(list) == 0
+	case []DBusObjRef:
+		return len(list) == 0
+	default:
+		return false
+	}
+}
+
+func normalizeInterfaceReply(values []any) ([]string, bool) {
+	if len(values) != 1 {
+		return nil, false
+	}
+	switch list := values[0].(type) {
+	case []string:
+		if len(list) == 0 {
+			return nil, true
+		}
+		return normalizeInterfaceList(list), true
+	case []any:
+		if len(list) == 0 {
+			return nil, true
+		}
+		var scratch [16]string
+		var tmp []string
+		if len(list) <= len(scratch) {
+			tmp = scratch[:0]
+		} else {
+			tmp = make([]string, 0, len(list))
+		}
+		for _, item := range list {
+			s, ok := item.(string)
+			if !ok {
+				return nil, false
+			}
+			tmp = append(tmp, s)
+		}
+		return normalizeInterfaceList(tmp), true
+	default:
+		return nil, false
+	}
+}
+
 func decodeStringSliceReply(values []any) ([]string, bool) {
 	if len(values) != 1 {
 		return nil, false
 	}
 	switch list := values[0].(type) {
 	case []string:
+		if len(list) == 0 {
+			return nil, true
+		}
 		return append([]string(nil), list...), true
 	case []any:
+		if len(list) == 0 {
+			return nil, true
+		}
 		out := make([]string, 0, len(list))
 		for _, item := range list {
 			s, ok := item.(string)

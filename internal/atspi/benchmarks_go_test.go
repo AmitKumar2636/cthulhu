@@ -7,6 +7,7 @@ package atspi
 import (
 	"context"
 	"fmt"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -652,4 +653,234 @@ func BenchmarkGoEventDispatch(b *testing.B) {
 			b.Fatalf("unexpected filtered=%d overflow=%d", filter.FilteredCount(), dispatcher.Overflow())
 		}
 	})
+}
+
+type benchSimulatedRTTFetcher struct {
+	delay time.Duration
+	gen   uint64
+
+	mu      sync.Mutex
+	nodes   map[ObjectID]GoNodeData
+	fetches int
+}
+
+func (f *benchSimulatedRTTFetcher) FetchNode(ctx context.Context, id ObjectID, opts GoCaptureOptions) (GoNodeData, error) {
+	if err := ctx.Err(); err != nil {
+		return GoNodeData{}, err
+	}
+	if f.delay > 0 {
+		time.Sleep(f.delay)
+	}
+	f.mu.Lock()
+	f.fetches++
+	node, ok := f.nodes[id]
+	f.mu.Unlock()
+	if !ok {
+		return GoNodeData{}, ErrObjectNotFound
+	}
+	return cloneGoNodeData(node), nil
+}
+
+func (f *benchSimulatedRTTFetcher) ProviderGeneration(string) uint64 {
+	return f.gen
+}
+
+func (f *benchSimulatedRTTFetcher) resetFetches() {
+	f.mu.Lock()
+	f.fetches = 0
+	f.mu.Unlock()
+}
+
+func (f *benchSimulatedRTTFetcher) fetchCount() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.fetches
+}
+
+func BenchmarkGoCaptureTreeSimulatedRTT(b *testing.B) {
+	const (
+		nodeCount = 1000
+		ipcDelay  = 100 * time.Microsecond
+	)
+	ctx := context.Background()
+	settled := func(ObjectID) bool { return true }
+
+	base, ids := buildBenchTreeFetcher(nodeCount)
+	fetcher := &benchSimulatedRTTFetcher{
+		delay: ipcDelay,
+		gen:   base.gen,
+		nodes: base.nodes,
+	}
+	capturer := NewGoTreeCapturer(fetcher)
+	opts := GoCaptureOptions{
+		Root:              ids[0],
+		Document:          true,
+		MaxNodes:          maxTreeNodes,
+		IsChildrenSettled: settled,
+	}
+
+	fetcher.resetFetches()
+	b.ReportAllocs()
+	b.ResetTimer()
+	for range b.N {
+		res, err := capturer.Capture(ctx, opts, nil)
+		if err != nil {
+			b.Fatalf("simulated RTT Capture failed: %v", err)
+		}
+		if len(res.Nodes) != nodeCount {
+			b.Fatalf("captured %d nodes, want %d", len(res.Nodes), nodeCount)
+		}
+		benchCaptureResultSink = res
+	}
+	b.StopTimer()
+	if got := fetcher.fetchCount(); got != b.N*nodeCount {
+		b.Fatalf("simulated RTT fetches = %d, want %d", got, b.N*nodeCount)
+	}
+}
+
+func BenchmarkGoEventFlood(b *testing.B) {
+	const (
+		noiseCount = 1000
+		realCount  = 10
+	)
+	fixedTime := time.Date(2026, 12, 28, 2, 0, 0, 0, time.UTC)
+	fixedNow := func() time.Time { return fixedTime }
+
+	fgWin := NewObjectID(":1.10", "/win/main")
+	fgBtn := NewObjectID(":1.10", "/btn/ok")
+	snapshots := map[ObjectID]Snapshot{
+		fgWin: {
+			BusName:            fgWin.BusName,
+			Path:               fgWin.Path,
+			Role:               "frame",
+			Name:               "Editor",
+			ApplicationName:    "editor",
+			ApplicationProcess: "gedit",
+			ApplicationPID:     4200,
+			StatesKnown:        true,
+			Active:             true,
+			Showing:            true,
+			Visible:            true,
+		},
+		fgBtn: {
+			BusName:            fgBtn.BusName,
+			Path:               fgBtn.Path,
+			Role:               "push button",
+			Name:               "OK",
+			ApplicationName:    "editor",
+			ApplicationProcess: "gedit",
+			ApplicationPID:     4200,
+			StatesKnown:        true,
+			Showing:            true,
+			Visible:            true,
+			Focused:            true,
+		},
+	}
+	fgState := GoForegroundState{
+		Foreground: ForegroundState{
+			Client: xorg.Foreground{
+				Known:       true,
+				Window:      1001,
+				PID:         4200,
+				Width:       1280,
+				Height:      800,
+				OuterWidth:  1280,
+				OuterHeight: 800,
+			},
+			Epoch: 1,
+		},
+		Window: fgWin,
+	}
+
+	noiseRaw := ATSPIEvent{
+		Type:               "object:property-change:accessible-parent",
+		Source:             ATSPIObjectReference{BusName: fgBtn.BusName, Path: dbus.ObjectPath(fgBtn.Path)},
+		HasSource:          true,
+		TopLevelObjectPath: dbus.ObjectPath(fgWin.Path),
+		PID:                4200,
+		HasPID:             true,
+	}
+	focusRaw := ATSPIEvent{
+		Type:               FocusEvent,
+		Source:             ATSPIObjectReference{BusName: fgBtn.BusName, Path: dbus.ObjectPath(fgBtn.Path)},
+		HasSource:          true,
+		TopLevelObjectPath: dbus.ObjectPath(fgWin.Path),
+		PID:                4200,
+		HasPID:             true,
+	}
+	stateFocusedRaw := ATSPIEvent{
+		Type:               FocusedStateEvent,
+		Detail1:            1,
+		Source:             ATSPIObjectReference{BusName: fgBtn.BusName, Path: dbus.ObjectPath(fgBtn.Path)},
+		HasSource:          true,
+		TopLevelObjectPath: dbus.ObjectPath(fgWin.Path),
+		PID:                4200,
+		HasPID:             true,
+	}
+
+	// Build flood stream: 1,000 non-semantic noise events + 10 real focus events.
+	const realStride = noiseCount / realCount
+	flood := make([]ATSPIEvent, 0, noiseCount+realCount)
+	realInserted := 0
+	for i := range noiseCount {
+		flood = append(flood, noiseRaw)
+		if (i+1)%realStride == 0 && realInserted < realCount {
+			if realInserted%2 == 0 {
+				flood = append(flood, focusRaw)
+			} else {
+				flood = append(flood, stateFocusedRaw)
+			}
+			realInserted++
+		}
+	}
+
+	filter := NewGoEventFilter(GoEventFilterConfig{
+		Foreground: fgState,
+		LookupSnapshot: func(id ObjectID) (Snapshot, bool) {
+			snap, ok := snapshots[id]
+			return snap, ok
+		},
+	})
+	dispatcher := NewGoEventDispatcher(GoEventDispatcherConfig{
+		Now:    fixedNow,
+		Filter: filter.AllowEvent,
+	})
+	events := dispatcher.Events()
+
+	var totalEnqueued, totalDropped int
+	b.ReportAllocs()
+	b.ResetTimer()
+	for range b.N {
+		enqueuedIter := 0
+		droppedIter := 0
+		for _, raw := range flood {
+			enqueued, _, err := dispatcher.Dispatch(raw, 0)
+			if err != nil {
+				b.Fatalf("flood Dispatch failed: %v", err)
+			}
+			if enqueued {
+				enqueuedIter++
+				benchEventSink = <-events
+			} else {
+				droppedIter++
+			}
+			benchBoolSink = enqueued
+		}
+		if enqueuedIter != realCount || droppedIter != noiseCount {
+			b.Fatalf("flood iteration enqueued=%d dropped=%d, want enqueued=%d dropped=%d", enqueuedIter, droppedIter, realCount, noiseCount)
+		}
+		totalEnqueued += enqueuedIter
+		totalDropped += droppedIter
+		benchIntSink = totalEnqueued + totalDropped
+	}
+	b.StopTimer()
+	if got := dispatcher.Overflow(); got != 0 {
+		b.Fatalf("flood overflow = %d, want 0", got)
+	}
+	if got := filter.FilteredCount(); got != 0 {
+		b.Fatalf("flood filter.FilteredCount() = %d, want 0 (noise dropped before filter)", got)
+	}
+	if totalEnqueued != b.N*realCount || totalDropped != b.N*noiseCount {
+		b.Fatalf("flood totals enqueued=%d dropped=%d, want %d/%d", totalEnqueued, totalDropped, b.N*realCount, b.N*noiseCount)
+	}
 }
