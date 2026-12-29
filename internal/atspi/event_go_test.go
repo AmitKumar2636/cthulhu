@@ -669,3 +669,122 @@ func TestGoEventDispatcherDispatchSignalAndRace(t *testing.T) {
 	close(stop)
 	wg.Wait()
 }
+
+func TestGoEventDispatcherDropsPropertyChangeFloodAndDeliversFocus(t *testing.T) {
+	var invalidated atomic.Int64
+	var enriched atomic.Int64
+	var filtered atomic.Int64
+
+	d := NewGoEventDispatcher(GoEventDispatcherConfig{
+		Invalidate: func(raw ATSPIEvent) []Repair {
+			invalidated.Add(1)
+			return nil
+		},
+		Enrich: func(raw ATSPIEvent, ev *Event) {
+			enriched.Add(1)
+		},
+		Filter: func(ev Event) bool {
+			filtered.Add(1)
+			return true
+		},
+	})
+	epoch := d.SecureEpoch()
+
+	noiseTypes := []string{
+		"object:property-change:accessible-parent",
+		"object:property-change:widget",
+		"object:property-change:renderer",
+		"object:property-change:accessible-description",
+	}
+	for i := 0; i < 200; i++ {
+		raw := ATSPIEvent{
+			Type:   noiseTypes[i%len(noiseTypes)],
+			Source: ATSPIObjectReference{BusName: ":1.42", Path: "/org/a11y/atspi/accessible/67"},
+		}
+		if enq, _, err := d.Dispatch(raw, epoch); err != nil || enq {
+			t.Fatalf("noise %d (%s): enq=%v err=%v, want false, nil", i, raw.Type, enq, err)
+		}
+	}
+
+	focus := ATSPIEvent{
+		Type:   FocusEvent,
+		Source: ATSPIObjectReference{BusName: ":1.42", Path: "/org/a11y/atspi/accessible/67"},
+	}
+	focused := ATSPIEvent{
+		Type:    FocusedStateEvent,
+		Detail1: 1,
+		Source:  ATSPIObjectReference{BusName: ":1.42", Path: "/org/a11y/atspi/accessible/67"},
+	}
+	nameChange := ATSPIEvent{
+		Type:   AccessibleNameEvent,
+		Source: ATSPIObjectReference{BusName: ":1.42", Path: "/org/a11y/atspi/accessible/67"},
+	}
+	valueChange := ATSPIEvent{
+		Type:   AccessibleValueEvent,
+		Source: ATSPIObjectReference{BusName: ":1.42", Path: "/org/a11y/atspi/accessible/67"},
+	}
+	for _, raw := range []ATSPIEvent{focus, focused, nameChange, valueChange} {
+		if enq, _, err := d.Dispatch(raw, epoch); err != nil || !enq {
+			t.Fatalf("%s: enq=%v err=%v, want true, nil", raw.Type, enq, err)
+		}
+	}
+
+	if d.Overflow() != 0 {
+		t.Fatalf("Overflow() = %d, want 0", d.Overflow())
+	}
+	if invalidated.Load() != 204 {
+		t.Fatalf("Invalidate calls = %d, want 204", invalidated.Load())
+	}
+	if enriched.Load() != 4 || filtered.Load() != 4 {
+		t.Fatalf("Enrich=%d Filter=%d, want 4/4", enriched.Load(), filtered.Load())
+	}
+
+	wantTypes := []string{FocusEvent, FocusedStateEvent, AccessibleNameEvent, AccessibleValueEvent}
+	for _, want := range wantTypes {
+		ev := <-d.Events()
+		if ev.Type != want || ev.Source.Path != "/org/a11y/atspi/accessible/67" {
+			t.Fatalf("got (%q, %q), want (%q, accessible/67)", ev.Type, ev.Source.Path, want)
+		}
+	}
+}
+
+func TestGoEventDispatcherFirefoxChromeAutocomplete(t *testing.T) {
+	inDoc := false
+	d := NewGoEventDispatcher(GoEventDispatcherConfig{
+		Enrich: func(raw ATSPIEvent, ev *Event) {
+			ev.Source.ApplicationProcess = "firefox"
+			ev.Source.Role = "combo box"
+			ev.Source.Editable = true
+			ev.Source.ReadOnly = false
+			ev.Source.HasPopup = true
+			ev.Source.Autocomplete = false
+			if inDoc {
+				ev.Source.BrailleContext = []Snapshot{
+					{Role: "document web", Path: "/doc"},
+				}
+			}
+		},
+	})
+	epoch := d.SecureEpoch()
+
+	urlBar := ATSPIEvent{
+		Type:   FocusEvent,
+		Source: ATSPIObjectReference{BusName: ":1.42", Path: "/org/a11y/atspi/accessible/67"},
+	}
+	if enq, _, err := d.Dispatch(urlBar, epoch); err != nil || !enq {
+		t.Fatalf("urlBar Dispatch: enq=%v err=%v", enq, err)
+	}
+	ev := <-d.Events()
+	if !ev.Source.Autocomplete {
+		t.Fatal("Firefox chrome URL-bar combo box did not set Autocomplete=true")
+	}
+
+	inDoc = true
+	if enq, _, err := d.Dispatch(urlBar, epoch); err != nil || !enq {
+		t.Fatalf("page combo Dispatch: enq=%v err=%v", enq, err)
+	}
+	ev = <-d.Events()
+	if ev.Source.Autocomplete {
+		t.Fatal("Firefox in-document combo box unexpectedly set Autocomplete=true")
+	}
+}

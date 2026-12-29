@@ -843,3 +843,40 @@ func TestGoEventFilterRaceConcurrentAccess(t *testing.T) {
 	}
 	wg.Wait()
 }
+
+func TestGoEventFilterDropsNonSemanticPropertyChanges(t *testing.T) {
+	// Even when foreground is unknown (conservative allow path), non-semantic
+	// property-change noise must be dropped before queueing.
+	filter := NewGoEventFilter(GoEventFilterConfig{})
+
+	dropped := []string{
+		"object:property-change",
+		"object:property-change:accessible-parent",
+		"object:property-change:accessible-description",
+		"object:property-change:widget",
+		"object:property-change:renderer",
+	}
+	for _, evType := range dropped {
+		ev := NewEvent(evType, Snapshot{BusName: ":1.42", Path: "/org/a11y/atspi/accessible/67"})
+		d := filter.ClassifyEvent(ev)
+		if d.Allow {
+			t.Fatalf("%s unexpectedly allowed: %+v", evType, d)
+		}
+	}
+	if filter.FilteredCount() != uint64(len(dropped)) {
+		t.Fatalf("FilteredCount() = %d, want %d", filter.FilteredCount(), len(dropped))
+	}
+
+	allowed := []string{
+		AccessibleNameEvent,
+		AccessibleValueEvent,
+		ValueChangedEvent,
+	}
+	for _, evType := range allowed {
+		ev := NewEvent(evType, Snapshot{BusName: ":1.42", Path: "/org/a11y/atspi/accessible/67"})
+		d := filter.ClassifyEvent(ev)
+		if !d.Allow {
+			t.Fatalf("%s unexpectedly rejected: %+v", evType, d)
+		}
+	}
+}

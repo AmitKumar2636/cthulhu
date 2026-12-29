@@ -196,12 +196,16 @@ func (d *GoEventDispatcher) Dispatch(raw ATSPIEvent, epoch uint64) (enqueued boo
 	if epoch != d.secureEpoch.Load() {
 		return false, repairs, nil
 	}
+	if isNonSemanticPropertyChangeEvent(event.Type) {
+		return false, repairs, nil
+	}
 	if enrich != nil {
 		enrich(raw, &event)
 	}
 	if epoch != d.secureEpoch.Load() {
 		return false, repairs, nil
 	}
+	applyGoFirefoxAutocomplete(&event.Source)
 	if filter != nil && !filter(event) {
 		return false, repairs, nil
 	}

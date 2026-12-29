@@ -1634,3 +1634,204 @@ func TestGoAdapterEnrichCachedListTableRedirect(t *testing.T) {
 		t.Fatalf("cached list-table selection = %+v", selEv.Source)
 	}
 }
+
+func TestGoAdapterDesktopPrefetchCacheGetItemsOnce(t *testing.T) {
+	const (
+		appBus    = ":1.ff"
+		leafCount = 99
+	)
+	appRoot := ObjectID{BusName: appBus, Path: "/org/a11y/atspi/accessible/root"}
+	desktopRoot := ObjectID{BusName: ATSPIRegistryBusName, Path: ATSPIRootPath}
+
+	leafRefs := make([]DBusObjRef, 0, leafCount)
+	cacheItems := make([][]any, 0, leafCount+1)
+	leafSet := make(map[string]int, leafCount)
+	for i := 0; i < leafCount; i++ {
+		p := dbus.ObjectPath("/org/a11y/atspi/accessible/p" + string(rune('a'+i/26)) + string(rune('a'+i%26)))
+		leafRefs = append(leafRefs, DBusObjRef{BusName: appBus, Path: p})
+		leafSet[string(p)] = i
+		cacheItems = append(cacheItems, []any{
+			[]any{appBus, p},
+			[]any{appBus, dbus.ObjectPath(appRoot.Path)},
+			[]any{appBus, dbus.ObjectPath(appRoot.Path)},
+			[]any{}, // legacy 9-field: empty children
+			[]string{ATSPIAccessibleIface},
+			"Paragraph",
+			uint32(ATSPIRoleParagraph),
+			"",
+			encodeTestStateWords(ATSPIStateVisible, ATSPIStateShowing, ATSPIStateSensitive),
+		})
+	}
+	rawChildRefs := make([]any, 0, len(leafRefs))
+	for _, ref := range leafRefs {
+		rawChildRefs = append(rawChildRefs, []any{ref.BusName, ref.Path})
+	}
+	// Prepend appRoot (with legacy 9-field children list).
+	cacheItems = append([][]any{{
+		[]any{appBus, dbus.ObjectPath(appRoot.Path)},
+		[]any{appBus, dbus.ObjectPath(appRoot.Path)},
+		[]any{desktopRoot.BusName, dbus.ObjectPath(desktopRoot.Path)},
+		rawChildRefs,
+		[]string{ATSPIAccessibleIface, ATSPIApplicationIface},
+		"Firefox",
+		uint32(ATSPIRoleApplication),
+		"",
+		encodeTestStateWords(ATSPIStateVisible, ATSPIStateShowing, ATSPIStateSensitive),
+	}}, cacheItems...)
+
+	runScenario := func(t *testing.T, noCache bool, failGetItems bool) (totalCalls int32, getItemsCalls int32, appPropCalls int32, nodes int) {
+		t.Helper()
+		var total, getItems, appProps atomic.Int32
+		caller := makeFakeATSPICaller(func(ctx context.Context, call DBusCall) ([]any, error) {
+			if vals, err, ok := handleRegistryAndMatch(call); ok {
+				return vals, err
+			}
+			if call.BusName == appBus {
+				total.Add(1)
+			}
+			if call.BusName == desktopRoot.BusName && call.Path == dbus.ObjectPath(desktopRoot.Path) {
+				handler := handleSimpleAccessible(
+					ATSPIRoleDesktopFrame,
+					"main",
+					[]DBusObjRef{{BusName: appBus, Path: dbus.ObjectPath(appRoot.Path)}},
+					encodeTestStateWords(ATSPIStateVisible, ATSPIStateShowing),
+				)
+				if vals, err, ok := handler(call); ok {
+					return vals, err
+				}
+			}
+			if call.Method == CacheGetItemsMethod && call.BusName == appBus {
+				getItems.Add(1)
+				if failGetItems {
+					return nil, context.DeadlineExceeded
+				}
+				return []any{cacheItems}, nil
+			}
+			if call.BusName == appBus {
+				if call.Method == ATSPIApplicationBusAddress {
+					return nil, dbus.Error{Name: "org.freedesktop.DBus.Error.UnknownMethod"}
+				}
+				if call.Method == ATSPIAccessibleGetApplication {
+					return []any{[]any{appBus, dbus.ObjectPath(appRoot.Path)}}, nil
+				}
+				if call.Method == dbusPropertiesGetMethod && len(call.Args) == 2 {
+					iface, _ := call.Args[0].(string)
+					prop, _ := call.Args[1].(string)
+					if iface == ATSPIAccessibleIface {
+						appProps.Add(1)
+						switch prop {
+						case "Name":
+							if call.Path == dbus.ObjectPath(appRoot.Path) {
+								return []any{dbus.MakeVariant("Firefox")}, nil
+							}
+							return []any{dbus.MakeVariant("Paragraph")}, nil
+						case "Description":
+							return []any{dbus.MakeVariant("")}, nil
+						case "ChildCount":
+							if call.Path == dbus.ObjectPath(appRoot.Path) {
+								return []any{dbus.MakeVariant(int32(leafCount))}, nil
+							}
+							return []any{dbus.MakeVariant(int32(0))}, nil
+						case "Parent":
+							return []any{dbus.MakeVariant([]any{desktopRoot.BusName, dbus.ObjectPath(desktopRoot.Path)})}, nil
+						}
+					}
+					if iface == ATSPIApplicationIface {
+						switch prop {
+						case "ToolkitName":
+							return []any{dbus.MakeVariant("Gecko")}, nil
+						case "Version":
+							return []any{dbus.MakeVariant("135.0")}, nil
+						}
+					}
+				}
+				if call.Method == ATSPIAccessibleGetRole {
+					if call.Path == dbus.ObjectPath(appRoot.Path) {
+						return []any{uint32(ATSPIRoleApplication)}, nil
+					}
+					return []any{uint32(ATSPIRoleParagraph)}, nil
+				}
+				if call.Method == ATSPIAccessibleGetRoleName {
+					if call.Path == dbus.ObjectPath(appRoot.Path) {
+						return []any{"application"}, nil
+					}
+					return []any{"paragraph"}, nil
+				}
+				if call.Method == ATSPIAccessibleGetState {
+					return []any{encodeTestStateWords(ATSPIStateVisible, ATSPIStateShowing, ATSPIStateSensitive)}, nil
+				}
+				if call.Method == ATSPIAccessibleGetInterfaces {
+					return []any{[]string{ATSPIAccessibleIface}}, nil
+				}
+				if call.Method == ATSPIAccessibleGetAttributes {
+					return []any{map[string]string{}}, nil
+				}
+				if call.Method == ATSPIAccessibleGetChildren {
+					if call.Path == dbus.ObjectPath(appRoot.Path) {
+						return []any{rawChildRefs}, nil
+					}
+					return []any{[]any{}}, nil
+				}
+			}
+			return nil, dbus.Error{Name: "org.freedesktop.DBus.Error.UnknownMethod"}
+		})
+
+		lookup := func(key string) (string, bool) {
+			if noCache && key == "ATSPI_NO_CACHE" {
+				return "1", true
+			}
+			return "", false
+		}
+		adapter := NewGoAdapter(GoAdapterConfig{
+			Transport: GoBackendTransport{
+				Shared:    caller,
+				Signals:   make(chan *dbus.Signal, 4),
+				LookupEnv: lookup,
+			},
+			EventTypes:         []string{},
+			CachePrepareBudget: 20 * time.Millisecond,
+		})
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		if err := adapter.Start(ctx); err != nil {
+			t.Fatalf("Start: %v", err)
+		}
+		defer func() { _ = adapter.Stop(context.Background()) }()
+
+		tree, err := adapter.CaptureDesktop(ctx)
+		if err != nil {
+			t.Fatalf("CaptureDesktop: %v", err)
+		}
+		tree.mu.RLock()
+		nodeCount := len(tree.nodes)
+		tree.mu.RUnlock()
+		return total.Load(), getItems.Load(), appProps.Load(), nodeCount
+	}
+
+	coldTotal, coldGetItems, coldProps, coldNodes := runScenario(t, true, false)
+	warmTotal, warmGetItems, warmProps, warmNodes := runScenario(t, false, false)
+	_, expiredGetItems, _, expiredNodes := runScenario(t, false, true)
+
+	t.Logf("100-node app bus D-Bus calls: no_cache=%d (props=%d, getItems=%d, nodes=%d) | cache_enabled=%d (props=%d, getItems=%d, nodes=%d)",
+		coldTotal, coldProps, coldGetItems, coldNodes,
+		warmTotal, warmProps, warmGetItems, warmNodes)
+
+	if coldNodes != leafCount+2 || warmNodes != leafCount+2 || expiredNodes != leafCount+2 {
+		t.Fatalf("unexpected node counts: cold=%d warm=%d expired=%d want=%d", coldNodes, warmNodes, expiredNodes, leafCount+2)
+	}
+	if coldGetItems != 0 {
+		t.Fatalf("ATSPI_NO_CACHE=1 called Cache.GetItems %d times, want 0", coldGetItems)
+	}
+	if warmGetItems != 1 {
+		t.Fatalf("cache-enabled CaptureDesktop called Cache.GetItems %d times, want 1", warmGetItems)
+	}
+	if warmProps != 0 {
+		t.Fatalf("cache-enabled CaptureDesktop issued %d Accessible Properties.Get calls, want 0", warmProps)
+	}
+	if warmTotal >= coldTotal/4 {
+		t.Fatalf("expected >4x D-Bus call reduction: warm=%d cold=%d", warmTotal, coldTotal)
+	}
+	if expiredGetItems != 1 {
+		t.Fatalf("timed-out Cache.GetItems retried (%d calls), want 1", expiredGetItems)
+	}
+}

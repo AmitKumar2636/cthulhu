@@ -84,11 +84,12 @@ type GoNodeCaptureResult struct {
 // GoSnapshotFetcher builds immutable node snapshots using ProviderRegistry,
 // optional ProviderCache hits, and bounded batched D-Bus calls.
 type GoSnapshotFetcher struct {
-	Registry       *ProviderRegistry
-	BatchInFlight  int
-	CallTimeout    time.Duration
-	MaxFieldLength int
-	LookupCache    func(ObjectID) (CachedCacheItem, bool)
+	Registry        *ProviderRegistry
+	BatchInFlight   int
+	CallTimeout     time.Duration
+	MaxFieldLength  int
+	LookupCache     func(ObjectID) (CachedCacheItem, bool)
+	PrepareBusCache func(ctx context.Context, busName string)
 
 	appMu    sync.Mutex
 	appCache map[string]cachedAppMetadata
@@ -201,6 +202,12 @@ func (fetcher *GoSnapshotFetcher) FetchNode(ctx context.Context, id ObjectID, op
 	}
 
 	path := dbus.ObjectPath(id.Path)
+	if !opts.IgnoreCache && fetcher.PrepareBusCache != nil && id.BusName != "" && id.BusName != ATSPIRegistryBusName {
+		fetcher.PrepareBusCache(ctx, id.BusName)
+		if err := ctx.Err(); err != nil {
+			return result, err
+		}
+	}
 	cached, hasCache := fetcher.lookupCachedItem(id, opts)
 
 	var (
@@ -211,6 +218,7 @@ func (fetcher *GoSnapshotFetcher) FetchNode(ctx context.Context, id ObjectID, op
 		hasChildCount bool
 		hasParent     bool
 		hasInterfaces bool
+		hasChildren   bool
 	)
 
 	if hasCache {
@@ -241,6 +249,23 @@ func (fetcher *GoSnapshotFetcher) FetchNode(ctx context.Context, id ObjectID, op
 		if cached.Has(CacheFieldInterfaces) {
 			result.Interfaces = normalizeInterfaceList(cached.Item.Interfaces)
 			hasInterfaces = true
+		}
+		if !opts.SkipChildren && !result.Snapshot.Defunct && len(cached.Item.Children) > 0 &&
+			(!hasChildCount || int32(len(cached.Item.Children)) == cached.Item.ChildCount) {
+			children := make([]ObjectID, 0, len(cached.Item.Children))
+			allValid := true
+			for _, ref := range cached.Item.Children {
+				cid := ObjectID{BusName: ref.BusName, Path: string(ref.Path)}
+				if !cid.Valid() {
+					allValid = false
+					break
+				}
+				children = append(children, cid)
+			}
+			if allValid {
+				result.Children = children
+				hasChildren = true
+			}
 		}
 	}
 
@@ -298,7 +323,7 @@ func (fetcher *GoSnapshotFetcher) FetchNode(ctx context.Context, id ObjectID, op
 	if !hasInterfaces {
 		addCore(coreInterfaces, ATSPIAccessibleGetInterfaces)
 	}
-	fetchChildren := !opts.SkipChildren && !result.Snapshot.Defunct && !(hasChildCount && result.Snapshot.ChildCount == 0)
+	fetchChildren := !opts.SkipChildren && !result.Snapshot.Defunct && !hasChildren && !(hasChildCount && result.Snapshot.ChildCount == 0)
 	if fetchChildren {
 		addCore(coreChildren, ATSPIAccessibleGetChildren)
 	}
@@ -637,10 +662,9 @@ func (fetcher *GoSnapshotFetcher) FetchNode(ctx context.Context, id ObjectID, op
 		followUpActions := actionCount > 0
 		if followUpText || followUpActions {
 			var (
-				followCalls  []DBusCall
-				textCallIdx  = -1
-				actionNames  []int
-				actionKeyIdx []int
+				followCalls []DBusCall
+				textCallIdx = -1
+				actionNames []int
 			)
 			if followUpText {
 				textCallIdx = len(followCalls)
@@ -657,20 +681,12 @@ func (fetcher *GoSnapshotFetcher) FetchNode(ctx context.Context, id ObjectID, op
 					limit = maxSnapshotActionInspectCount
 				}
 				actionNames = make([]int, limit)
-				actionKeyIdx = make([]int, limit)
 				for i := 0; i < limit; i++ {
 					actionNames[i] = len(followCalls)
 					followCalls = append(followCalls, DBusCall{
 						BusName: id.BusName,
 						Path:    path,
 						Method:  atspiActionGetNameMethod,
-						Args:    []any{int32(i)},
-					})
-					actionKeyIdx[i] = len(followCalls)
-					followCalls = append(followCalls, DBusCall{
-						BusName: id.BusName,
-						Path:    path,
-						Method:  atspiActionGetKeyBindMethod,
 						Args:    []any{int32(i)},
 					})
 				}
@@ -711,7 +727,6 @@ func (fetcher *GoSnapshotFetcher) FetchNode(ctx context.Context, id ObjectID, op
 					if isAnchor && strings.EqualFold(name, "doDefault") {
 						sawDoDefault = true
 					}
-					_ = actionKeyIdx[i]
 				}
 				if !result.Snapshot.SupportsClick && sawDoDefault && len(result.Children) > 0 {
 					labelled, err := fetcher.anchorHasClickLabel(ctx, id.BusName, result.Children, &result)

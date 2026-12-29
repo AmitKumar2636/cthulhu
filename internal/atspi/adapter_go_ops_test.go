@@ -710,22 +710,32 @@ func TestGoAdapterOpsDocumentTextActionsAndBraille(t *testing.T) {
 	bus := ":1.99"
 	docPath := "/org/a11y/atspi/accessible/doc"
 	linkPath := "/org/a11y/atspi/accessible/link"
+	chromePath := "/org/a11y/atspi/accessible/chrome_combo"
 	docID := NewObjectID(bus, docPath)
 	linkID := NewObjectID(bus, linkPath)
+	chromeID := NewObjectID(bus, chromePath)
 
 	var scrollCalls, caretCalls, doActionCalls atomic.Int32
 	adapter, _ := startTestGoAdapter(t, func(ctx context.Context, call DBusCall) ([]any, error) {
 		switch call.Method {
 		case ATSPIAccessibleGetRole:
-			if string(call.Path) == docPath {
+			switch string(call.Path) {
+			case docPath:
 				return []any{uint32(ATSPIRoleDocumentWeb)}, nil
+			case chromePath:
+				return []any{uint32(ATSPIRoleComboBox)}, nil
+			default:
+				return []any{uint32(ATSPIRoleLink)}, nil
 			}
-			return []any{uint32(ATSPIRoleLink)}, nil
 		case ATSPIAccessibleGetRoleName:
-			if string(call.Path) == docPath {
+			switch string(call.Path) {
+			case docPath:
 				return []any{"document web"}, nil
+			case chromePath:
+				return []any{"combo box"}, nil
+			default:
+				return []any{"link"}, nil
 			}
-			return []any{"link"}, nil
 		case ATSPIAccessibleGetState:
 			return encodeTestStateSet(ATSPIStateFocused, ATSPIStateShowing, ATSPIStateVisible), nil
 		case ATSPIAccessibleGetAttributes:
@@ -819,6 +829,9 @@ func TestGoAdapterOpsDocumentTextActionsAndBraille(t *testing.T) {
 	}
 	if docCtx.Document.ID() != docID {
 		t.Fatalf("DocumentContext.Document = %v, want %v", docCtx.Document.ID(), docID)
+	}
+	if _, err := adapter.CaptureDocumentContext(ctx, chromeID); !errors.Is(err, ErrNotInDocument) {
+		t.Fatalf("CaptureDocumentContext(chrome combo box) = %v, want ErrNotInDocument", err)
 	}
 
 	// CaptureDocumentSoundGeometry respects toggle.

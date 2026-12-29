@@ -805,6 +805,9 @@ func (a *GoAdapter) CaptureDocumentContext(ctx context.Context, focus ObjectID) 
 	if err != nil {
 		return DocumentContext{}, err
 	}
+	if !goCtx.InDocument() {
+		return DocumentContext{}, ErrNotInDocument
+	}
 	result := DocumentContext{Ancestors: goCtx.Ancestors}
 	if tree := a.currentDocumentTree(); tree != nil {
 		if goCtx.Document.Valid() {

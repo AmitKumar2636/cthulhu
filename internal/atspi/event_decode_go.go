@@ -148,6 +148,32 @@ func isGoDocumentLifecycleEvent(eventType string) bool {
 		eventType == DocumentLoadStoppedEvent
 }
 
+func isNonSemanticPropertyChangeEvent(eventType string) bool {
+	return (eventType == "object:property-change" || strings.HasPrefix(eventType, "object:property-change:")) &&
+		eventType != AccessibleNameEvent &&
+		eventType != AccessibleValueEvent
+}
+
+func goSnapshotInDocument(snapshot Snapshot) bool {
+	for _, ancestors := range [][]Snapshot{snapshot.BrailleContext, snapshot.SpeechContext} {
+		for _, anc := range ancestors {
+			if anc.Role == "document web" || anc.Role == "document frame" {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func applyGoFirefoxAutocomplete(snapshot *Snapshot) {
+	if snapshot == nil || snapshot.Autocomplete {
+		return
+	}
+	if snapshot.Role == "combo box" && strings.EqualFold(snapshot.ApplicationProcess, "firefox") {
+		snapshot.Autocomplete = isFirefoxChromeAutocomplete(*snapshot, goSnapshotInDocument(*snapshot))
+	}
+}
+
 func isGoSemanticStateEvent(eventType string) bool {
 	switch eventType {
 	case "object:state-changed:checked",

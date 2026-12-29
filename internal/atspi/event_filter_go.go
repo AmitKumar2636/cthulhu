@@ -147,6 +147,15 @@ func (f *GoEventFilter) ClassifyEvent(event Event) GoEventFilterDecision {
 
 	fgState := f.Foreground()
 	eventType := canonicalObjectChangeEventType(event.Type)
+	if isNonSemanticPropertyChangeEvent(eventType) {
+		f.filtered.Add(1)
+		return GoEventFilterDecision{
+			Allow:         false,
+			Reason:        "non-semantic property change",
+			OriginBusName: event.Source.BusName,
+			Window:        event.Window,
+		}
+	}
 
 	src := event.Source
 	originBus := src.BusName

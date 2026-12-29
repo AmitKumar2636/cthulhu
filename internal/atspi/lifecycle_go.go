@@ -1152,6 +1152,13 @@ func (a *GoAdapter) Start(ctx context.Context) error {
 		}
 		return cache.CachedItem(id)
 	}
+	snapshotFetcher.PrepareBusCache = func(fetchCtx context.Context, busName string) {
+		run := a.currentRun()
+		if run == nil {
+			return
+		}
+		a.prepareBusCache(fetchCtx, run, busName)
+	}
 	nodeFetcher := NewGoSnapshotNodeFetcher(snapshotFetcher)
 	capturer := NewGoTreeCapturer(nodeFetcher)
 
@@ -1463,26 +1470,66 @@ func (a *GoAdapter) drainSignalsSlice(run *goAdapterRun, ctx context.Context) bo
 	}
 }
 
+func (a *GoAdapter) prepareBusCache(ctx context.Context, run *goAdapterRun, busName string) {
+	if a == nil || run == nil || run.registry == nil || busName == "" || busName == ATSPIRegistryBusName {
+		return
+	}
+	if ctx == nil || ctx.Err() != nil {
+		return
+	}
+	if run.registry.IsProviderHung(busName, time.Now()) {
+		return
+	}
+	if CacheWaitDisabled(run.registry.lookupEnv) {
+		if cache := run.registry.Cache(busName); cache != nil {
+			cache.MarkDisabled()
+		}
+		return
+	}
+	cache := run.registry.Cache(busName)
+	if cache == nil {
+		return
+	}
+	switch cache.State() {
+	case CacheStateReady, CacheStateUnsupported, CacheStateDisabled, CacheStatePending, CacheStateExpired:
+		return
+	}
+	if !cache.BeginGetItems(CacheLayoutLegacy) {
+		return
+	}
+	route, err := run.registry.ResolveRoute(ctx, busName)
+	if err != nil {
+		cache.FailGetItems(err)
+		return
+	}
+	// Use route.Caller directly so a slow/unsupported Cache.GetItems does not
+	// trip the provider's hung-breaker for ordinary per-node fetches.
+	callCtx, cancel := context.WithTimeout(ctx, a.captureTimeout())
+	values, err := route.Caller.Call(callCtx, DBusCall{
+		BusName: busName,
+		Path:    dbus.ObjectPath(CachePath),
+		Method:  CacheGetItemsMethod,
+	})
+	cancel()
+	if ctx.Err() != nil {
+		cache.FailGetItems(ctx.Err())
+		return
+	}
+	_ = cache.ApplyGetItemsReply(values, err)
+}
+
 func (a *GoAdapter) prepareCacheForRoot(run *goAdapterRun, root ObjectID) func(context.Context, ObjectID) error {
 	if !root.Valid() || root.BusName == ATSPIRegistryBusName {
 		return nil
 	}
 	return func(ctx context.Context, target ObjectID) error {
+		a.prepareBusCache(ctx, run, target.BusName)
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		cache := run.registry.Cache(target.BusName)
 		if cache == nil {
 			return nil
-		}
-		if cache.BeginGetItems(CacheLayoutLegacy) {
-			values, _, err := run.registry.CallProvider(ctx, target.BusName, DBusCall{
-				BusName: target.BusName,
-				Path:    dbus.ObjectPath(CachePath),
-				Method:  CacheGetItemsMethod,
-			}, a.captureTimeout())
-			if ctx.Err() != nil {
-				cache.FailGetItems(ctx.Err())
-				return ctx.Err()
-			}
-			_ = cache.ApplyGetItemsReply(values, err)
 		}
 		_, err := PrepareProviderCache(ctx, cache, CachePrepareOps{
 			Budget: a.cachePrepareBudget(),
