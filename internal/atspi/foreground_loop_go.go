@@ -248,18 +248,10 @@ func (a *GoAdapter) applyForeground(client xorg.Foreground) {
 	if a == nil {
 		return
 	}
-	prev := a.Foreground()
-	if client == prev.Client {
+	changed, fg, window := a.setForegroundState(client)
+	if !changed || a.filter == nil {
 		return
 	}
-	a.SetForeground(client)
-	fg := a.Foreground()
-	if a.filter == nil {
-		return
-	}
-	a.stateMu.Lock()
-	window := a.foregroundWindow
-	a.stateMu.Unlock()
 	prefsPID := a.preferencesPID.Load()
 	a.filter.SetForeground(GoForegroundState{
 		Foreground:     fg,

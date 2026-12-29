@@ -7,6 +7,7 @@ package atspi
 import (
 	"context"
 	"errors"
+	"fmt"
 	"log/slog"
 	"strings"
 	"sync"
@@ -36,6 +37,14 @@ type goEchoFocus struct {
 	object, origin, window ObjectID
 	epoch                  uint64
 	editable               bool
+}
+
+type goPreLockFocus struct {
+	window            ObjectID
+	windowDescription string
+	object            ObjectID
+	role              string
+	foreground        ForegroundState
 }
 
 type goLibreOfficeHeaderKey struct {
@@ -140,26 +149,37 @@ func (a *GoAdapter) SetForeground(client xorg.Foreground) {
 	if a == nil {
 		return
 	}
-	prev := a.Foreground()
+	_, _, _ = a.setForegroundState(client)
+}
+
+func (a *GoAdapter) setForegroundState(client xorg.Foreground) (bool, ForegroundState, ObjectID) {
+	a.stateMu.Lock()
+	var prev ForegroundState
+	if cur := a.foreground.Load(); cur != nil {
+		prev = *cur
+	}
 	if client == prev.Client {
-		return
+		window := a.foregroundWindow
+		a.stateMu.Unlock()
+		return false, prev, window
 	}
 	next := ForegroundState{Client: client, Epoch: prev.Epoch}
 	if client.Known != prev.Client.Known || client.Window != prev.Client.Window {
 		next.Epoch++
-		a.stateMu.Lock()
 		a.foregroundWindow = ObjectID{}
 		a.selectedTabWindow = ObjectID{}
 		a.activeDocument = ObjectID{}
-		a.stateMu.Unlock()
 	}
+	window := a.foregroundWindow
 	a.foreground.Store(&next)
+	a.stateMu.Unlock()
 	if a.foregroundChanges != nil {
 		select {
 		case a.foregroundChanges <- struct{}{}:
 		default:
 		}
 	}
+	return true, next, window
 }
 
 // ForegroundTitle returns the most recently published window title bound to its
@@ -189,12 +209,18 @@ func (a *GoAdapter) SetForegroundTitle(title xorg.WindowTitle) {
 	if a == nil {
 		return
 	}
-	state := a.Foreground()
-	value := ForegroundTitle{Title: title, Epoch: state.Epoch}
-	if value == a.ForegroundTitle() {
+	a.stateMu.Lock()
+	var epoch uint64
+	if state := a.foreground.Load(); state != nil {
+		epoch = state.Epoch
+	}
+	value := ForegroundTitle{Title: title, Epoch: epoch}
+	if prev := a.foregroundTitle.Load(); prev != nil && *prev == value {
+		a.stateMu.Unlock()
 		return
 	}
 	a.foregroundTitle.Store(&value)
+	a.stateMu.Unlock()
 	if a.titleChanges != nil {
 		select {
 		case a.titleChanges <- struct{}{}:
@@ -227,12 +253,15 @@ func (a *GoAdapter) isSecureInputActive() bool {
 // SetSecureInputActive updates the secure-input gate (for example, screen lock),
 // cancels any in-flight secure request contexts, clears echo focus, advances the
 // secure/reset epochs, drops retained trees/slots/refs/tabs via
-// ResetSecureState, and drains buffered events.
+// ResetSecureState, and drains buffered events. On unlock (active == false), it
+// emits a non-blocking WindowActivatedEvent using non-sensitive pre-lock focus
+// metadata so presentation can recover without leaking sensitive text.
 func (a *GoAdapter) SetSecureInputActive(active bool) {
 	if a == nil {
 		return
 	}
 	a.secureMu.Lock()
+	wasActive := a.secure.Load()
 	if a.secureCancel != nil {
 		a.secureCancel()
 	}
@@ -243,13 +272,83 @@ func (a *GoAdapter) SetSecureInputActive(active bool) {
 	a.secure.Store(active)
 	a.secureMu.Unlock()
 
+	if active && !wasActive {
+		// Snapshot only non-sensitive metadata before ResetSecureState clears trees.
+		var saved goPreLockFocus
+		saved.foreground = a.Foreground()
+		if focus := a.echoFocus.Load(); focus != nil && focus.epoch == saved.foreground.Epoch {
+			saved.object = focus.object
+			saved.window = focus.window
+		}
+		if !saved.window.Valid() {
+			a.stateMu.Lock()
+			saved.window = a.foregroundWindow
+			a.stateMu.Unlock()
+		}
+		if saved.object.Valid() {
+			if snap, ok := a.lookupCachedSnapshot(saved.object); ok {
+				if !isPasswordRole(snap.Role) {
+					saved.role = snap.Role
+				}
+				for _, anc := range snap.BrailleContext {
+					if isGoWindowRole(anc.Role) && anc.Description != "" {
+						saved.windowDescription = sanitizeSnapshotField(anc.Description)
+						break
+					}
+				}
+			}
+		}
+		if saved.windowDescription == "" && saved.window.Valid() {
+			if winSnap, ok := a.lookupCachedSnapshot(saved.window); ok && winSnap.Description != "" {
+				saved.windowDescription = sanitizeSnapshotField(winSnap.Description)
+			}
+		}
+		if saved.window.Valid() || saved.object.Valid() {
+			cp := saved
+			a.stateMu.Lock()
+			a.preLockFocus = &cp
+			a.stateMu.Unlock()
+		}
+	}
+
+	var preLock *goPreLockFocus
+	if !active && wasActive {
+		a.stateMu.Lock()
+		preLock = a.preLockFocus
+		a.preLockFocus = nil
+		a.stateMu.Unlock()
+	}
+
 	a.ResetSecureState()
 
-	if events := a.Events(); events != nil {
-		// Drain buffered events from a custom EventsChan only if it's our own
-		// dispatcher queue (ResetSecureState already drained dispatcher.events).
-		if a.cfg.EventsChan == nil && a.dispatcher != nil {
-			drainEvents(a.dispatcher.events)
+	if !active && wasActive && a.dispatcher != nil {
+		if preLock != nil {
+			sourceID := preLock.object
+			if !sourceID.Valid() {
+				sourceID = preLock.window
+			}
+			recovery := Event{
+				Type:              WindowActivatedEvent,
+				Window:            preLock.window,
+				WindowDescription: preLock.windowDescription,
+				Source: Snapshot{
+					BusName: sourceID.BusName,
+					Path:    sourceID.Path,
+					Role:    preLock.role,
+				},
+				Foreground: a.Foreground(),
+				Captured:   time.Now(),
+			}
+			select {
+			case a.dispatcher.events <- recovery:
+			default:
+				a.overflow.Add(1)
+			}
+		} else if run := a.currentRun(); run != nil && run.recoverUnlock != nil {
+			select {
+			case run.recoverUnlock <- struct{}{}:
+			default:
+			}
 		}
 	}
 }
@@ -363,6 +462,9 @@ func (a *GoAdapter) ObserveEchoFocus(event Event) {
 	}
 	if !event.Source.ID().Valid() {
 		return
+	}
+	if gain {
+		a.retainFocusObject(event.Source.ID())
 	}
 	origin := NewObjectID(event.Source.BusName, event.OriginPath)
 	if !gain && current != nil {
@@ -792,6 +894,9 @@ func (a *GoAdapter) CaptureDocumentContext(ctx context.Context, focus ObjectID) 
 	run := a.currentRun()
 	if run == nil || run.documentOps == nil {
 		return DocumentContext{}, ErrGoAdapterStopped
+	}
+	if !a.isRetainedDocumentObject(run, focus) {
+		return DocumentContext{}, fmt.Errorf("%w: document focus bus %q path %q", ErrObjectNotFound, focus.BusName, focus.Path)
 	}
 	reqCtx, cancel, err := a.secureRequestContext(ctx)
 	if err != nil {
@@ -1577,6 +1682,7 @@ func (a *GoAdapter) RouteBraille(ctx context.Context, route BrailleRoute) error 
 	if err != nil {
 		return err
 	}
+	a.enrichGoBrailleLineSnapshot(reqCtx, run, route.Focus, &content.Snapshot, -1)
 	if !validGoBrailleRoute(content.Snapshot, route) {
 		return ErrStaleObject
 	}

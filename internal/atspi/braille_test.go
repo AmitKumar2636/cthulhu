@@ -1,5 +1,3 @@
-//go:build !atspi_purego
-
 package atspi
 
 import (
@@ -26,7 +24,7 @@ func TestBrailleRouteRejectsChangedLineAndFocus(t *testing.T) {
 	s.StatesKnown, s.Focused = true, true
 	captureBrailleLine(&s, "é猫", "é", 12)
 	route := BrailleRoute{Focus: s.ID(), Line: "é猫", Start: 12, Offset: 14}
-	if !validBrailleRoute(s, route) {
+	if !validGoBrailleRoute(s, route) {
 		t.Fatal("valid EOL route rejected")
 	}
 	for _, change := range []func(*Snapshot){
@@ -42,19 +40,24 @@ func TestBrailleRouteRejectsChangedLineAndFocus(t *testing.T) {
 	} {
 		changed := s
 		change(&changed)
-		if validBrailleRoute(changed, route) {
+		if validGoBrailleRoute(changed, route) {
 			t.Fatalf("accepted stale/protected route %+v", changed)
 		}
 	}
 	for _, offset := range []int{-1, 11, 15} {
 		route.Offset = offset
-		if validBrailleRoute(s, route) {
+		if validGoBrailleRoute(s, route) {
 			t.Fatalf("accepted offset %d", offset)
 		}
 	}
 }
 
-func assertNativeBrailleRouting(t *testing.T, ctx context.Context, adapter *Adapter) {
+type brailleRouter interface {
+	Events() <-chan Event
+	RouteBraille(context.Context, BrailleRoute) error
+}
+
+func assertNativeBrailleRouting(t *testing.T, ctx context.Context, adapter brailleRouter) {
 	t.Helper()
 	wait := func(name string, offset int) Snapshot {
 		t.Helper()

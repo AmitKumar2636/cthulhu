@@ -1225,3 +1225,215 @@ func TestGoPipelineCycleGuardPartialAndStaleRetry(t *testing.T) {
 		}
 	})
 }
+
+func TestGoCaptureIntersectsAncestorViewportClip(t *testing.T) {
+	const (
+		bus     = ":1.55"
+		fullStr = "Clipped probe text OFFSCREEN"
+	)
+	containerID := NewObjectID(bus, "/org/a11y/atspi/accessible/box")
+	labelID := NewObjectID(bus, "/org/a11y/atspi/accessible/label")
+	visibleLen := len("Clipped probe") // chars 0..12 fit inside x < 100
+
+	var seenMu sync.Mutex
+	var maxPointX int32
+
+	caller := &snapshotFakeCaller{
+		handle: func(ctx context.Context, call DBusCall) ([]any, error) {
+			switch call.Path {
+			case dbus.ObjectPath(containerID.Path):
+				switch call.Method {
+				case dbusPropertiesGetMethod:
+					if len(call.Args) == 2 {
+						switch call.Args[1] {
+						case "Name":
+							return []any{dbus.MakeVariant("Viewport")}, nil
+						case "Description":
+							return []any{dbus.MakeVariant("")}, nil
+						case "ChildCount":
+							return []any{dbus.MakeVariant(int32(1))}, nil
+						case "Parent":
+							return []any{dbus.MakeVariant([]any{bus, dbus.ObjectPath("/")})}, nil
+						}
+					}
+				case ATSPIAccessibleGetRole:
+					return []any{ATSPIRolePanel}, nil
+				case ATSPIAccessibleGetRoleName:
+					return []any{"panel"}, nil
+				case ATSPIAccessibleGetState:
+					return []any{encodeTestStateWords(ATSPIStateVisible, ATSPIStateShowing)}, nil
+				case ATSPIAccessibleGetAttributes:
+					return []any{map[string]string{}}, nil
+				case ATSPIAccessibleGetInterfaces:
+					return []any{[]string{ATSPIAccessibleIface, ATSPIComponentIface}}, nil
+				case ATSPIAccessibleGetChildren:
+					return []any{[]any{[]any{bus, dbus.ObjectPath(labelID.Path)}}}, nil
+				case ATSPIComponentGetExtents:
+					return []any{[]any{int32(0), int32(0), int32(100), int32(40)}}, nil
+				}
+			case dbus.ObjectPath(labelID.Path):
+				switch call.Method {
+				case dbusPropertiesGetMethod:
+					if len(call.Args) == 2 {
+						switch call.Args[1] {
+						case "Name":
+							return []any{dbus.MakeVariant("Clipped review probe")}, nil
+						case "Description":
+							return []any{dbus.MakeVariant("")}, nil
+						case "ChildCount":
+							return []any{dbus.MakeVariant(int32(0))}, nil
+						case "Parent":
+							return []any{dbus.MakeVariant([]any{bus, dbus.ObjectPath(containerID.Path)})}, nil
+						case atspiTextCharacterCount:
+							return []any{dbus.MakeVariant(int32(utf8.RuneCountInString(fullStr)))}, nil
+						}
+					}
+				case ATSPIAccessibleGetRole:
+					return []any{ATSPIRoleLabel}, nil
+				case ATSPIAccessibleGetRoleName:
+					return []any{"label"}, nil
+				case ATSPIAccessibleGetState:
+					return []any{encodeTestStateWords(ATSPIStateVisible, ATSPIStateShowing)}, nil
+				case ATSPIAccessibleGetAttributes:
+					return []any{map[string]string{}}, nil
+				case ATSPIAccessibleGetInterfaces:
+					return []any{[]string{ATSPIAccessibleIface, ATSPIComponentIface, ATSPITextIface}}, nil
+				case ATSPIComponentGetExtents:
+					// Label extends well past the parent viewport width of 100.
+					return []any{[]any{int32(0), int32(0), int32(400), int32(40)}}, nil
+				case ATSPITextGetStringAtOffset:
+					return []any{fullStr, int32(0), int32(utf8.RuneCountInString(fullStr))}, nil
+				case ATSPITextGetRangeExtents:
+					start := call.Args[0].(int32)
+					end := call.Args[1].(int32)
+					// Each glyph is 10px wide, so offset 10+ exceeds the 100px viewport.
+					return []any{start * 10, int32(0), (end - start) * 10, int32(20)}, nil
+				case ATSPITextGetOffsetAtPoint:
+					x := call.Args[0].(int32)
+					seenMu.Lock()
+					if x > maxPointX {
+						maxPointX = x
+					}
+					seenMu.Unlock()
+					off := int(x / 10)
+					if off >= len(fullStr) {
+						off = len(fullStr) - 1
+					}
+					return []any{int32(off)}, nil
+				case ATSPITextGetText:
+					start := int(call.Args[0].(int32))
+					end := int(call.Args[1].(int32))
+					if end > len(fullStr) {
+						end = len(fullStr)
+					}
+					return []any{fullStr[start:end]}, nil
+				case dbusPropertiesGetMethod + ".CaretOffset":
+					return []any{dbus.MakeVariant(int32(0))}, nil
+				}
+			}
+			return nil, dbus.Error{Name: "org.freedesktop.DBus.Error.UnknownMethod", Body: []any{"unhandled"}}
+		},
+	}
+
+	fetcher, _ := newSnapshotTestFetcher(t, caller)
+	capturer := NewGoTreeCapturer(NewGoSnapshotNodeFetcher(fetcher))
+	res, err := capturer.Capture(context.Background(), GoCaptureOptions{
+		Root:            containerID,
+		ReviewBusName:   bus,
+		PrefetchWorkers: 2,
+	}, nil)
+	if err != nil {
+		t.Fatalf("Capture failed: %v", err)
+	}
+	var labelText VisibleText
+	found := false
+	for _, n := range res.Nodes {
+		if n.Snapshot.ID() == labelID {
+			labelText = n.Text
+			found = true
+			break
+		}
+	}
+	if !found {
+		t.Fatalf("label node missing from capture")
+	}
+	var content strings.Builder
+	for _, r := range labelText.Ranges {
+		content.WriteString(r.Text)
+	}
+	if !labelText.Known {
+		t.Fatalf("expected clipped text to be known, got issue=%q", labelText.Issue)
+	}
+	if strings.Contains(content.String(), "OFFSCREEN") {
+		t.Fatalf("clipped text leaked offscreen content: %q", content.String())
+	}
+	if !strings.HasPrefix(content.String(), "Clipped ") {
+		t.Fatalf("clipped text = %q, want prefix %q (expected around %d chars)", content.String(), "Clipped ", visibleLen)
+	}
+	seenMu.Lock()
+	gotMaxX := maxPointX
+	seenMu.Unlock()
+	if gotMaxX >= 100 {
+		t.Fatalf("GetOffsetAtPoint queried x=%d outside parent viewport width 100", gotMaxX)
+	}
+}
+
+func TestGoCapturePageTabPreservesParentViewport(t *testing.T) {
+	root := NewObjectID(":1.60", "/root")
+	tab := NewObjectID(":1.60", "/tab")
+	page := NewObjectID(":1.60", "/page")
+
+	viewport := Rectangle{X: 0, Y: 0, Width: 200, Height: 100}
+	tabHeader := Rectangle{X: 0, Y: 0, Width: 80, Height: 24}
+	pageBounds := Rectangle{X: 0, Y: 24, Width: 200, Height: 76}
+
+	f := newFakeGoNodeFetcher()
+	f.nodes[root] = GoNodeData{
+		ID:       root,
+		Snapshot: Snapshot{BusName: root.BusName, Path: root.Path, Role: "panel"},
+		Children: []ObjectID{tab},
+		Geometry: Geometry{VisibilityKnown: true, Visible: true, Showing: true, BoundsKnown: true, Bounds: viewport},
+	}
+	f.nodes[tab] = GoNodeData{
+		ID:       tab,
+		Snapshot: Snapshot{BusName: tab.BusName, Path: tab.Path, Role: "page tab"},
+		Children: []ObjectID{page},
+		Geometry: Geometry{VisibilityKnown: true, Visible: true, Showing: true, BoundsKnown: true, Bounds: tabHeader},
+	}
+	f.nodes[page] = GoNodeData{
+		ID:       page,
+		Snapshot: Snapshot{BusName: page.BusName, Path: page.Path, Role: "panel"},
+		Geometry: Geometry{VisibilityKnown: true, Visible: true, Showing: true, BoundsKnown: true, Bounds: pageBounds},
+	}
+
+	var gotPageClip Rectangle
+	var gotPageClipped bool
+	capturer := NewGoTreeCapturer(&clipRecordingFetcher{
+		inner: f,
+		onFetch: func(ctx context.Context, id ObjectID) {
+			if id == page {
+				gotPageClip, gotPageClipped = goCaptureClipFrom(ctx)
+			}
+		},
+	})
+	if _, err := capturer.Capture(context.Background(), GoCaptureOptions{Root: root, ReviewBusName: root.BusName}, nil); err != nil {
+		t.Fatalf("Capture failed: %v", err)
+	}
+	if !gotPageClipped || gotPageClip != viewport {
+		t.Fatalf("page child clip = (%v, clipped=%v), want (%v, clipped=true)", gotPageClip, gotPageClipped, viewport)
+	}
+}
+
+type clipRecordingFetcher struct {
+	inner   GoNodeFetcher
+	onFetch func(ctx context.Context, id ObjectID)
+}
+
+func (f *clipRecordingFetcher) FetchNode(ctx context.Context, id ObjectID, opts GoCaptureOptions) (GoNodeData, error) {
+	f.onFetch(ctx, id)
+	return f.inner.FetchNode(ctx, id, opts)
+}
+
+func (f *clipRecordingFetcher) ProviderGeneration(busName string) uint64 {
+	return f.inner.ProviderGeneration(busName)
+}

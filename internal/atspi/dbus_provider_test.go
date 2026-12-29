@@ -1208,3 +1208,76 @@ func TestProviderCrossGenerationPoisoning(t *testing.T) {
 		}
 	})
 }
+
+func TestProviderResolveRouteWaiterRespectsContextCancel(t *testing.T) {
+	const bus = ":1.42"
+	inDiscover := make(chan struct{})
+	releaseDiscover := make(chan struct{})
+	var closeOnce sync.Once
+	release := func() { closeOnce.Do(func() { close(releaseDiscover) }) }
+	t.Cleanup(release)
+
+	shared := &providerFakeCaller{
+		handle: func(ctx context.Context, call DBusCall) ([]any, error) {
+			if call.Method == ATSPIApplicationBusAddress {
+				close(inDiscover)
+				<-releaseDiscover
+				return []any{""}, nil
+			}
+			return nil, nil
+		},
+	}
+	registry := newTestProviderRegistry(shared)
+	t.Cleanup(func() { _ = registry.Close() })
+
+	// First caller blocks inside discoverRoute holding resolveLock.
+	leaderDone := make(chan error, 1)
+	go func() {
+		_, err := registry.ResolveRoute(context.Background(), bus)
+		leaderDone <- err
+	}()
+	<-inDiscover
+
+	// Second caller with cancelable context returns context.Canceled immediately
+	// while the leader is still blocked inside discoverRoute.
+	cancelCtx, cancel := context.WithCancel(context.Background())
+	cancelDone := make(chan error, 1)
+	go func() {
+		_, err := registry.ResolveRoute(cancelCtx, bus)
+		cancelDone <- err
+	}()
+	time.Sleep(20 * time.Millisecond)
+	cancel()
+	select {
+	case err := <-cancelDone:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("canceled waiter error = %v, want context.Canceled", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("canceled waiter blocked on resolveLock while leader was in discoverRoute")
+	}
+
+	// Third caller with short deadline returns context.DeadlineExceeded immediately.
+	deadlineCtx, cancelDeadline := context.WithTimeout(context.Background(), 20*time.Millisecond)
+	defer cancelDeadline()
+	_, err := registry.ResolveRoute(deadlineCtx, bus)
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("deadline waiter error = %v, want context.DeadlineExceeded", err)
+	}
+
+	// Releasing the leader completes cleanly and caches the resolved route.
+	release()
+	if err := <-leaderDone; err != nil {
+		t.Fatalf("leader ResolveRoute error = %v", err)
+	}
+	route, err := registry.ResolveRoute(context.Background(), bus)
+	if err != nil {
+		t.Fatalf("post-release ResolveRoute error = %v", err)
+	}
+	if route.BusName != bus || route.Caller != shared || route.Private {
+		t.Fatalf("post-release route = %#v", route)
+	}
+	if calls := len(shared.snapshot()); calls != 1 {
+		t.Fatalf("discovery called %d times, want 1", calls)
+	}
+}

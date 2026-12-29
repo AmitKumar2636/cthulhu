@@ -418,6 +418,36 @@ func TestGoForegroundLoopDefaultWaylandNoop(t *testing.T) {
 	})
 }
 
+func TestGoForegroundLoopAtomicApplyForeground(t *testing.T) {
+	adapter := newTestForegroundAdapter(GoForegroundMonitorConfig{})
+	const workers = 6
+	const iters = 100
+	var wg sync.WaitGroup
+	for w := 0; w < workers; w++ {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			for i := 1; i <= iters; i++ {
+				adapter.applyForeground(xorg.Foreground{
+					Known:  true,
+					Window: uint64(id*1000 + i),
+					PID:    id + 1,
+				})
+			}
+		}(w)
+	}
+	wg.Wait()
+
+	fg := adapter.Foreground()
+	if fg.Epoch == 0 {
+		t.Fatal("expected positive foreground epoch")
+	}
+	filterFG := adapter.Filter().Foreground()
+	if filterFG.Foreground.Epoch == 0 || filterFG.Foreground.Epoch > fg.Epoch {
+		t.Fatalf("filter foreground epoch %d out of range for adapter epoch %d", filterFG.Foreground.Epoch, fg.Epoch)
+	}
+}
+
 func TestGoForegroundLoopZeroCgoImports(t *testing.T) {
 	fset := token.NewFileSet()
 	for _, path := range []string{"foreground_loop_go.go", "lifecycle_go.go"} {

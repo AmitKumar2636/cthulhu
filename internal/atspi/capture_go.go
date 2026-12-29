@@ -23,6 +23,43 @@ const (
 // in-flight walk.
 var ErrProviderGenerationChanged = errors.New("AT-SPI provider generation changed during capture")
 
+type goCaptureClipKey struct{}
+
+type goCaptureClip struct {
+	rect    Rectangle
+	clipped bool
+}
+
+func withGoCaptureClip(ctx context.Context, rect Rectangle, clipped bool) context.Context {
+	if !clipped {
+		return ctx
+	}
+	return context.WithValue(ctx, goCaptureClipKey{}, goCaptureClip{rect: rect, clipped: true})
+}
+
+func goCaptureClipFrom(ctx context.Context) (Rectangle, bool) {
+	if ctx == nil {
+		return Rectangle{}, false
+	}
+	clip, ok := ctx.Value(goCaptureClipKey{}).(goCaptureClip)
+	return clip.rect, ok && clip.clipped
+}
+
+func effectiveGoNodeClip(parentClip Rectangle, parentClipped bool, geom Geometry, role string) (Rectangle, bool) {
+	clip, clipped := parentClip, parentClipped
+	if geom.BoundsKnown {
+		if clipped {
+			clip, _ = clip.Intersection(geom.Bounds)
+		} else {
+			clip = geom.Bounds
+			clipped = true
+		}
+	} else if geom.VisibilityKnown && (!geom.Visible || !geom.Showing) && role != "application" && role != "desktop frame" {
+		clip, clipped = Rectangle{}, true
+	}
+	return clip, clipped
+}
+
 // GoNodeData holds the pure-Go metadata for a single accessible node returned
 // by a GoNodeFetcher.
 type GoNodeData struct {
@@ -176,9 +213,13 @@ func (a *GoSnapshotNodeFetcher) FetchNode(ctx context.Context, id ObjectID, opts
 	if snapOpts.IncludeText && !snap.Defunct && snap.Role != "password text" && snap.CharacterCount > 0 &&
 		data.Geometry.BoundsKnown && data.Geometry.Bounds.Valid() &&
 		(!reviewOnly || (data.Geometry.VisibilityKnown && data.Geometry.Visible && data.Geometry.Showing)) {
-		data.Text = a.captureNodeVisibleText(ctx, id, snap, data.Geometry.Bounds)
-		if ctx.Err() != nil {
-			return data, ctx.Err()
+		parentClip, parentClipped := goCaptureClipFrom(ctx)
+		clip, _ := effectiveGoNodeClip(parentClip, parentClipped, data.Geometry, snap.Role)
+		if clip.Valid() {
+			data.Text = a.captureNodeVisibleText(ctx, id, snap, clip)
+			if ctx.Err() != nil {
+				return data, ctx.Err()
+			}
 		}
 	}
 	return data, nil
@@ -527,8 +568,10 @@ type goPrefetchEntry struct {
 }
 
 type goPrefetchJob struct {
-	id    ObjectID
-	entry *goPrefetchEntry
+	id      ObjectID
+	clip    Rectangle
+	clipped bool
+	entry   *goPrefetchEntry
 }
 
 type goFrontierPrefetcher struct {
@@ -586,7 +629,7 @@ func (pf *goFrontierPrefetcher) inflightCount() int {
 	return len(pf.entries)
 }
 
-func (pf *goFrontierPrefetcher) submit(id ObjectID) bool {
+func (pf *goFrontierPrefetcher) submit(id ObjectID, clip Rectangle, clipped bool) bool {
 	if _, exists := pf.entries[id]; exists || len(pf.entries) >= pf.maxPending {
 		return false
 	}
@@ -603,7 +646,7 @@ func (pf *goFrontierPrefetcher) submit(id ObjectID) bool {
 			go pf.runWorker()
 		}
 	}
-	pf.queue = append(pf.queue, goPrefetchJob{id: id, entry: entry})
+	pf.queue = append(pf.queue, goPrefetchJob{id: id, clip: clip, clipped: clipped, entry: entry})
 	pf.cond.Signal()
 	pf.mu.Unlock()
 	pf.entries[id] = entry
@@ -647,7 +690,7 @@ func (pf *goFrontierPrefetcher) runWorker() {
 		if pf.recordTime {
 			started = time.Now()
 		}
-		data, err := pf.fetcher.FetchNode(pf.ctx, job.id, pf.opts)
+		data, err := pf.fetcher.FetchNode(withGoCaptureClip(pf.ctx, job.clip, job.clipped), job.id, pf.opts)
 		var dur time.Duration
 		if pf.recordTime {
 			dur = time.Since(started)
@@ -699,6 +742,8 @@ func (c *GoTreeCapturer) walk(
 	type pendingItem struct {
 		id          ObjectID
 		parentIndex int
+		clip        Rectangle
+		clipped     bool
 	}
 
 	initCap := min(128, opts.MaxNodes)
@@ -737,7 +782,7 @@ func (c *GoTreeCapturer) walk(
 				continue
 			}
 			if isLikelyDirtyNode(candID, previous) {
-				pf.submit(candID)
+				pf.submit(candID, pending[i].clip, pending[i].clipped)
 			}
 		}
 	}
@@ -834,12 +879,12 @@ func (c *GoTreeCapturer) walk(
 					data, err = entry.res.data, entry.res.err
 				} else {
 					started := time.Now()
-					data, err = c.Fetcher.FetchNode(ctx, item.id, opts)
+					data, err = c.Fetcher.FetchNode(withGoCaptureClip(ctx, item.clip, item.clipped), item.id, opts)
 					c.recordStage(opts, "fetch-node", item.id, started)
 				}
 			} else {
 				started := time.Now()
-				data, err = c.Fetcher.FetchNode(ctx, item.id, opts)
+				data, err = c.Fetcher.FetchNode(withGoCaptureClip(ctx, item.clip, item.clipped), item.id, opts)
 				c.recordStage(opts, "fetch-node", item.id, started)
 			}
 			if err != nil {
@@ -995,9 +1040,16 @@ func (c *GoTreeCapturer) walk(
 			admitted = rawChildren
 		}
 
+		childClip, childClipped := effectiveGoNodeClip(item.clip, item.clipped, data.Geometry, data.Snapshot.Role)
+		if data.Snapshot.Role == "page tab" && data.Geometry.Visible && data.Geometry.Showing {
+			// A tab's bounds describe its header, while its accessible children
+			// can be the displayed page below it. Preserve the parent viewport.
+			childClip, childClipped = item.clip, item.clipped
+		}
+
 		// Push in reverse order so the LIFO stack visits children in forward order.
 		for i := len(admitted) - 1; i >= 0; i-- {
-			pending = append(pending, pendingItem{id: admitted[i], parentIndex: parentIndex})
+			pending = append(pending, pendingItem{id: admitted[i], parentIndex: parentIndex, clip: childClip, clipped: childClipped})
 		}
 
 		data.Children = admitted

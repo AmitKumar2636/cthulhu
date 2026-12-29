@@ -34,6 +34,11 @@ type GoEventDispatcherConfig struct {
 	// OnSecureReset is optionally called after AdvanceSecureEpoch increments the
 	// epoch and clears pending state. Always called with no lock held.
 	OnSecureReset func(newEpoch uint64)
+
+	// IsSecure optionally reports whether secure input (such as screen lock)
+	// is currently active. When it returns true, events are dropped before
+	// decoding, enrichment, filtering, or queueing.
+	IsSecure func() bool
 }
 
 type pendingSelectionEvent struct {
@@ -55,6 +60,7 @@ type GoEventDispatcher struct {
 	invalidate    func(raw ATSPIEvent) []Repair
 	enrich        func(raw ATSPIEvent, ev *Event)
 	onSecureReset func(newEpoch uint64)
+	isSecure      func() bool
 	pending       *pendingSelectionEvent
 }
 
@@ -72,6 +78,7 @@ func NewGoEventDispatcher(cfg GoEventDispatcherConfig) *GoEventDispatcher {
 		invalidate:    cfg.Invalidate,
 		enrich:        cfg.Enrich,
 		onSecureReset: cfg.OnSecureReset,
+		isSecure:      cfg.IsSecure,
 	}
 }
 
@@ -162,10 +169,21 @@ func (d *GoEventDispatcher) FlushPendingSelection() bool {
 	defer d.mu.Unlock()
 	pending := d.pending
 	d.pending = nil
-	if pending == nil || pending.epoch != d.secureEpoch.Load() {
+	if pending == nil || d.isSecureLocked() || pending.epoch != d.secureEpoch.Load() {
 		return false
 	}
 	return d.enqueueLocked(pending.event)
+}
+
+func (d *GoEventDispatcher) isSecureLocked() bool {
+	return d.isSecure != nil && d.isSecure()
+}
+
+func (d *GoEventDispatcher) isSecureActive() bool {
+	d.mu.Lock()
+	fn := d.isSecure
+	d.mu.Unlock()
+	return fn != nil && fn()
 }
 
 // Dispatch decodes raw, applies Invalidate and Enrich before filtering or
@@ -173,7 +191,7 @@ func (d *GoEventDispatcher) FlushPendingSelection() bool {
 // deferred selection ordering, and performs non-blocking delivery to Events().
 // No locks are held while invoking Now, Invalidate, Enrich, or Filter.
 func (d *GoEventDispatcher) Dispatch(raw ATSPIEvent, epoch uint64) (enqueued bool, repairs []Repair, err error) {
-	if epoch != d.secureEpoch.Load() {
+	if epoch != d.secureEpoch.Load() || d.isSecureActive() {
 		return false, nil, nil
 	}
 
@@ -193,7 +211,7 @@ func (d *GoEventDispatcher) Dispatch(raw ATSPIEvent, epoch uint64) (enqueued boo
 	if invalidate != nil {
 		repairs = invalidate(raw)
 	}
-	if epoch != d.secureEpoch.Load() {
+	if epoch != d.secureEpoch.Load() || d.isSecureActive() {
 		return false, repairs, nil
 	}
 	if isNonSemanticPropertyChangeEvent(event.Type) {
@@ -202,7 +220,7 @@ func (d *GoEventDispatcher) Dispatch(raw ATSPIEvent, epoch uint64) (enqueued boo
 	if enrich != nil {
 		enrich(raw, &event)
 	}
-	if epoch != d.secureEpoch.Load() {
+	if epoch != d.secureEpoch.Load() || d.isSecureActive() {
 		return false, repairs, nil
 	}
 	applyGoFirefoxAutocomplete(&event.Source)
@@ -213,7 +231,7 @@ func (d *GoEventDispatcher) Dispatch(raw ATSPIEvent, epoch uint64) (enqueued boo
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	currentEpoch := d.secureEpoch.Load()
-	if epoch != currentEpoch {
+	if epoch != currentEpoch || d.isSecureLocked() {
 		return false, repairs, nil
 	}
 
@@ -237,7 +255,7 @@ func (d *GoEventDispatcher) Dispatch(raw ATSPIEvent, epoch uint64) (enqueued boo
 
 // DispatchSignal decodes a godbus AT-SPI event signal and dispatches it.
 func (d *GoEventDispatcher) DispatchSignal(signal *dbus.Signal, epoch uint64) (enqueued bool, repairs []Repair, err error) {
-	if epoch != d.secureEpoch.Load() {
+	if epoch != d.secureEpoch.Load() || d.isSecureActive() {
 		return false, nil, nil
 	}
 	raw, err := DecodeEventSignal(signal)

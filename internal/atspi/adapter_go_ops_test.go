@@ -13,6 +13,7 @@ import (
 	"log/slog"
 	"reflect"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -833,7 +834,9 @@ func TestGoAdapterOpsDocumentTextActionsAndBraille(t *testing.T) {
 	if docCtx.Document.ID() != docID || docCtx.TopLevel.ID() != docID {
 		t.Fatalf("DocumentContext = (doc=%v top=%v), want %v", docCtx.Document.ID(), docCtx.TopLevel.ID(), docID)
 	}
-	// CaptureDocumentContext without an installed documentTree still returns valid refs.
+	// CaptureDocumentContext without an installed documentTree still returns valid refs
+	// when the focus object is retained.
+	adapter.retainFocusObject(linkID)
 	adapter.stateMu.Lock()
 	savedTree := adapter.documentTree
 	adapter.documentTree = nil
@@ -851,8 +854,15 @@ func TestGoAdapterOpsDocumentTextActionsAndBraille(t *testing.T) {
 	if noTreeCtx.Document.ID() != docID || noTreeCtx.TopLevel.ID() != docID {
 		t.Fatalf("DocumentContext (no documentTree) = (doc=%v top=%v), want %v", noTreeCtx.Document.ID(), noTreeCtx.TopLevel.ID(), docID)
 	}
+	// Retained non-document chrome node returns ErrNotInDocument.
+	adapter.retainFocusObject(chromeID)
 	if _, err := adapter.CaptureDocumentContext(ctx, chromeID); !errors.Is(err, ErrNotInDocument) {
 		t.Fatalf("CaptureDocumentContext(chrome combo box) = %v, want ErrNotInDocument", err)
+	}
+	// Unretained object returns ErrObjectNotFound without D-Bus calls.
+	unretainedID := NewObjectID(bus, "/org/a11y/atspi/accessible/unretained")
+	if _, err := adapter.CaptureDocumentContext(ctx, unretainedID); !errors.Is(err, ErrObjectNotFound) {
+		t.Fatalf("CaptureDocumentContext(unretained) = %v, want ErrObjectNotFound", err)
 	}
 
 	// CaptureDocumentSoundGeometry respects toggle.
@@ -964,5 +974,214 @@ func TestGoAdapterOpsDocumentTextActionsAndBraille(t *testing.T) {
 	stale.Epoch++
 	if err := adapter.PerformAccessibleAction(ctx, stale, "click"); !errors.Is(err, ErrStaleObject) {
 		t.Fatalf("PerformAccessibleAction(stale epoch) = %v, want ErrStaleObject", err)
+	}
+}
+
+func TestGoAdapterOpsAtomicForegroundAndTitle(t *testing.T) {
+	adapter := NewGoAdapter(GoAdapterConfig{})
+
+	const workers = 8
+	const iters = 200
+	done := make(chan struct{})
+	var lastEpoch atomic.Uint64
+
+	go func() {
+		for {
+			select {
+			case <-done:
+				return
+			default:
+				_ = adapter.Foreground()
+				_ = adapter.ForegroundTitle()
+			}
+		}
+	}()
+
+	errCh := make(chan error, workers)
+	var wg sync.WaitGroup
+	for w := 0; w < workers; w++ {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			for i := 1; i <= iters; i++ {
+				win := uint64(id*10000 + i)
+				adapter.SetForeground(xorg.Foreground{Known: true, Window: win, PID: id + 1})
+				adapter.SetForegroundTitle(xorg.WindowTitle{Window: win, Title: fmt.Sprintf("title-%d", win)})
+				fg := adapter.Foreground()
+				for {
+					prev := lastEpoch.Load()
+					if fg.Epoch <= prev || lastEpoch.CompareAndSwap(prev, fg.Epoch) {
+						break
+					}
+				}
+			}
+			errCh <- nil
+		}(w)
+	}
+	wg.Wait()
+	close(done)
+
+	fg := adapter.Foreground()
+	if fg.Epoch == 0 {
+		t.Fatal("expected positive foreground epoch after concurrent updates")
+	}
+	title := adapter.ForegroundTitle()
+	if title.Epoch > fg.Epoch {
+		t.Fatalf("title epoch %d exceeded foreground epoch %d", title.Epoch, fg.Epoch)
+	}
+}
+
+func TestGoAdapterOpsSecureUnlockRecovery(t *testing.T) {
+	adapter, _ := startTestGoAdapter(t, func(ctx context.Context, call DBusCall) ([]any, error) {
+		t.Fatalf("unexpected D-Bus call during secure lock/unlock: %s", call.Method)
+		return nil, nil
+	})
+
+	bus := ":1.78"
+	winID := NewObjectID(bus, "/org/a11y/atspi/accessible/win")
+	editID := NewObjectID(bus, "/org/a11y/atspi/accessible/edit")
+	fg := xorg.Foreground{Known: true, Window: 424, PID: 100, Width: 800, Height: 600}
+	adapter.SetForeground(fg)
+	installTestDocumentTree(adapter, winID, []TreeNode{
+		{
+			Snapshot: Snapshot{BusName: bus, Path: winID.Path, Role: "frame", Name: "Inbox", Description: "Mail Window", StatesKnown: true, Active: true},
+			Children: []ObjectID{editID},
+		},
+		{
+			Snapshot: Snapshot{BusName: bus, Path: editID.Path, Role: "text", Name: "Subject", Text: "TOP SECRET BODY", ValueText: "SECRET VALUE", Editable: true, Focused: true, StatesKnown: true},
+		},
+	})
+	adapter.ObserveEchoFocus(Event{
+		Type:       FocusEvent,
+		Window:     winID,
+		Source:     Snapshot{BusName: bus, Path: editID.Path, Role: "text", Editable: true, Focused: true},
+		Foreground: adapter.Foreground(),
+	})
+
+	adapter.SetSecureInputActive(true)
+	// Ensure no stale events sit in queue after lock.
+	select {
+	case ev := <-adapter.Events():
+		t.Fatalf("unexpected event queued while locked: %+v", ev)
+	default:
+	}
+
+	adapter.SetSecureInputActive(false)
+	select {
+	case ev := <-adapter.Events():
+		if ev.Type != WindowActivatedEvent {
+			t.Fatalf("unlock recovery event type = %q, want %q", ev.Type, WindowActivatedEvent)
+		}
+		if ev.Window != winID {
+			t.Fatalf("unlock recovery Window = %v, want %v", ev.Window, winID)
+		}
+		if ev.WindowDescription != "Mail Window" {
+			t.Fatalf("unlock recovery WindowDescription = %q, want %q", ev.WindowDescription, "Mail Window")
+		}
+		if ev.Source.ID() != editID || ev.Source.Role != "text" {
+			t.Fatalf("unlock recovery Source = %+v, want id=%v role=text", ev.Source, editID)
+		}
+		if ev.Source.Text != "" || ev.Source.ValueText != "" || ev.Source.Name != "" {
+			t.Fatalf("unlock recovery must not leak sensitive text/value/name: %+v", ev.Source)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for unlock recovery WindowActivatedEvent")
+	}
+
+	// Second unlock without a prior lock does not emit a duplicate recovery event.
+	adapter.SetSecureInputActive(false)
+	select {
+	case ev := <-adapter.Events():
+		t.Fatalf("unexpected duplicate unlock recovery event: %+v", ev)
+	default:
+	}
+}
+
+func TestGoAdapterRouteBrailleRevalidatesLiveLine(t *testing.T) {
+	bus := ":1.brailleroute"
+	editID := NewObjectID(bus, "/org/a11y/atspi/accessible/edit")
+
+	var focused atomic.Bool
+	focused.Store(true)
+	var setCaretOffset atomic.Int32
+	setCaretOffset.Store(-1)
+
+	adapter, _ := startTestGoAdapter(t, func(ctx context.Context, call DBusCall) ([]any, error) {
+		switch call.Method {
+		case ATSPIAccessibleGetRoleName:
+			if string(call.Path) == editID.Path {
+				return []any{"text"}, nil
+			}
+			return []any{"application"}, nil
+		case ATSPIAccessibleGetRole:
+			if string(call.Path) == editID.Path {
+				return []any{uint32(ATSPIRoleText)}, nil
+			}
+			return []any{uint32(ATSPIRoleApplication)}, nil
+		case ATSPIAccessibleGetState:
+			if focused.Load() {
+				return encodeTestStateSet(ATSPIStateFocused, ATSPIStateEditable), nil
+			}
+			return encodeTestStateSet(ATSPIStateEditable), nil
+		case ATSPIAccessibleGetAttributes:
+			return []any{map[string]string{}}, nil
+		case ATSPIAccessibleGetInterfaces:
+			return []any{[]string{ATSPIAccessibleIface, ATSPITextIface}}, nil
+		case ATSPITextIface + ".GetCaretOffset":
+			return []any{int32(6)}, nil
+		case ATSPITextIface + ".GetStringAtOffset":
+			return []any{"Caret 猫 text", int32(0), int32(12)}, nil
+		case ATSPITextIface + ".SetCaretOffset":
+			if len(call.Args) == 1 {
+				if off, ok := call.Args[0].(int32); ok {
+					setCaretOffset.Store(off)
+				}
+			}
+			return []any{true}, nil
+		case dbusPropertiesGetMethod:
+			iface, _ := call.Args[0].(string)
+			prop, _ := call.Args[1].(string)
+			switch iface + "." + prop {
+			case ATSPIAccessibleIface + ".Name":
+				return []any{dbus.MakeVariant("Caret review probe")}, nil
+			case ATSPIAccessibleIface + ".Parent":
+				return []any{dbus.MakeVariant([]any{"", dbus.ObjectPath(ATSPINullPath)})}, nil
+			case ATSPITextIface + ".CharacterCount":
+				return []any{dbus.MakeVariant(int32(12))}, nil
+			case ATSPITextIface + ".CaretOffset":
+				return []any{dbus.MakeVariant(int32(6))}, nil
+			}
+			return []any{dbus.MakeVariant("")}, nil
+		default:
+			return nil, dbus.Error{Name: "org.freedesktop.DBus.Error.UnknownMethod"}
+		}
+	})
+
+	route := BrailleRoute{Focus: editID, Line: "Caret 猫 text", Start: 0, Offset: 1}
+	if err := adapter.RouteBraille(context.Background(), route); err != nil {
+		t.Fatalf("RouteBraille valid route failed: %v", err)
+	}
+	if got := setCaretOffset.Load(); got != 1 {
+		t.Fatalf("SetCaretOffset = %d, want 1", got)
+	}
+
+	// Stale line text must fail with ErrStaleObject without moving the caret.
+	setCaretOffset.Store(-1)
+	staleLine := route
+	staleLine.Line = "Old text"
+	if err := adapter.RouteBraille(context.Background(), staleLine); !errors.Is(err, ErrStaleObject) {
+		t.Fatalf("RouteBraille stale line err = %v, want ErrStaleObject", err)
+	}
+	if got := setCaretOffset.Load(); got != -1 {
+		t.Fatalf("SetCaretOffset called on stale line: %d", got)
+	}
+
+	// Unfocused object must fail with ErrStaleObject without moving the caret.
+	focused.Store(false)
+	if err := adapter.RouteBraille(context.Background(), route); !errors.Is(err, ErrStaleObject) {
+		t.Fatalf("RouteBraille unfocused err = %v, want ErrStaleObject", err)
+	}
+	if got := setCaretOffset.Load(); got != -1 {
+		t.Fatalf("SetCaretOffset called on unfocused object: %d", got)
 	}
 }

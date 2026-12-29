@@ -8,6 +8,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net"
+	"net/url"
 	"strings"
 	"sync"
 	"time"
@@ -135,6 +137,10 @@ func BatchCall(ctx context.Context, caller DBusCaller, calls []DBusCall, inFligh
 		}()
 	}
 	for index := range calls {
+		if err := ctx.Err(); err != nil {
+			results[index] = unansweredDBusResult(err)
+			continue
+		}
 		select {
 		case <-ctx.Done():
 			results[index] = unansweredDBusResult(ctx.Err())
@@ -379,33 +385,9 @@ func DialP2P(ctx context.Context, address string) (*dbus.Conn, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	type dialResult struct {
-		conn *dbus.Conn
-		err  error
-	}
-	dialed := make(chan dialResult, 1)
-	go func() {
-		conn, err := dbus.Dial(address)
-		dialed <- dialResult{conn: conn, err: err}
-	}()
-	var conn *dbus.Conn
-	select {
-	case <-ctx.Done():
-		go func() {
-			result := <-dialed
-			if result.conn != nil {
-				_ = result.conn.Close()
-			}
-		}()
-		return nil, ctx.Err()
-	case result := <-dialed:
-		if result.err != nil {
-			if result.conn != nil {
-				_ = result.conn.Close()
-			}
-			return nil, result.err
-		}
-		conn = result.conn
+	conn, err := dialDBusConn(ctx, address)
+	if err != nil {
+		return nil, err
 	}
 	if err := ctx.Err(); err != nil {
 		_ = conn.Close()
@@ -434,4 +416,82 @@ func DialP2P(ctx context.Context, address string) (*dbus.Conn, error) {
 		return nil, err
 	}
 	return conn, nil
+}
+
+func dialDBusConn(ctx context.Context, address string) (*dbus.Conn, error) {
+	if unixAddr, ok := parseUnixDBusAddress(address); ok {
+		var dialer net.Dialer
+		netConn, err := dialer.DialContext(ctx, "unix", unixAddr)
+		if err != nil {
+			return nil, err
+		}
+		if err := ctx.Err(); err != nil {
+			_ = netConn.Close()
+			return nil, err
+		}
+		conn, err := dbus.NewConn(netConn)
+		if err != nil {
+			_ = netConn.Close()
+			return nil, err
+		}
+		return conn, nil
+	}
+	type dialResult struct {
+		conn *dbus.Conn
+		err  error
+	}
+	dialed := make(chan dialResult, 1)
+	go func() {
+		conn, err := dbus.Dial(address)
+		dialed <- dialResult{conn: conn, err: err}
+	}()
+	select {
+	case <-ctx.Done():
+		go func() {
+			result := <-dialed
+			if result.conn != nil {
+				_ = result.conn.Close()
+			}
+		}()
+		return nil, ctx.Err()
+	case result := <-dialed:
+		if result.err != nil {
+			if result.conn != nil {
+				_ = result.conn.Close()
+			}
+			return nil, result.err
+		}
+		return result.conn, nil
+	}
+}
+
+func parseUnixDBusAddress(address string) (string, bool) {
+	trimmed := strings.TrimSpace(address)
+	if !strings.HasPrefix(trimmed, "unix:") || strings.Contains(trimmed, ";") {
+		return "", false
+	}
+	params := strings.TrimPrefix(trimmed, "unix:")
+	for _, pair := range strings.Split(params, ",") {
+		key, rawVal, ok := strings.Cut(pair, "=")
+		if !ok {
+			continue
+		}
+		val, err := url.PathUnescape(rawVal)
+		if err != nil {
+			return "", false
+		}
+		switch key {
+		case "path":
+			if val == "" {
+				return "", false
+			}
+			return val, true
+		case "abstract":
+			if val == "" {
+				return "", false
+			}
+			return "@" + val, true
+		}
+	}
+	return "", false
 }

@@ -15,8 +15,6 @@
 // You should have received a copy of the GNU General Public License along with
 // this program. If not, see <https://www.gnu.org/licenses/gpl-3.0.html>.
 
-//go:build !atspi_purego
-
 package atspi
 
 import (
@@ -36,7 +34,10 @@ func TestNativeGUITablePresentation(t *testing.T) {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
 	defer cancel()
-	adapter := New()
+	adapter, err := NewBackend(DefaultBackendSelection())
+	if err != nil {
+		t.Fatal(err)
+	}
 	if err := adapter.Start(ctx); err != nil {
 		t.Fatal(err)
 	}
@@ -108,7 +109,10 @@ func TestNativeGUIListTableFocus(t *testing.T) {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
 	defer cancel()
-	adapter := New()
+	adapter, err := NewBackend(DefaultBackendSelection())
+	if err != nil {
+		t.Fatal(err)
+	}
 	if err := adapter.Start(ctx); err != nil {
 		t.Fatal(err)
 	}
@@ -163,7 +167,10 @@ func TestNativeGUITableFocusPresentsSelectedChild(t *testing.T) {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
 	defer cancel()
-	adapter := New()
+	adapter, err := NewBackend(DefaultBackendSelection())
+	if err != nil {
+		t.Fatal(err)
+	}
 	if err := adapter.Start(ctx); err != nil {
 		t.Fatal(err)
 	}
@@ -215,7 +222,10 @@ func TestNativeGUITableMultiselectionFocus(t *testing.T) {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
 	defer cancel()
-	adapter := New()
+	adapter, err := NewBackend(DefaultBackendSelection())
+	if err != nil {
+		t.Fatal(err)
+	}
 	if err := adapter.Start(ctx); err != nil {
 		t.Fatal(err)
 	}
@@ -281,7 +291,10 @@ func TestNativeSteamBigPictureFocus(t *testing.T) {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 	defer cancel()
-	adapter := New()
+	adapter, err := NewBackend(DefaultBackendSelection())
+	if err != nil {
+		t.Fatal(err)
+	}
 	if err := adapter.Start(ctx); err != nil {
 		t.Fatal(err)
 	}
@@ -292,6 +305,13 @@ func TestNativeSteamBigPictureFocus(t *testing.T) {
 			t.Errorf("stop adapter: %v", err)
 		}
 	}()
+	fg, ok := adapter.(interface {
+		Foreground() ForegroundState
+		ForegroundChanges() <-chan struct{}
+	})
+	if !ok {
+		t.Fatalf("backend %T does not support foreground monitoring", adapter)
+	}
 	frames := 0
 	focused := make(map[ObjectID]string)
 	var steamWindow uint64
@@ -299,8 +319,8 @@ func TestNativeSteamBigPictureFocus(t *testing.T) {
 		select {
 		case <-ctx.Done():
 			t.Fatalf("Steam exposed %d frame activations and %d distinct named controls; launch Big Picture and press Tab at least twice before the timeout", frames, len(focused))
-		case <-adapter.ForegroundChanges():
-			foreground := adapter.Foreground().Client
+		case <-fg.ForegroundChanges():
+			foreground := fg.Foreground().Client
 			if steamWindow != 0 && foreground.Known && foreground.Window != steamWindow {
 				t.Fatal("foreground left Steam before two controls were observed")
 			}
@@ -356,7 +376,10 @@ func TestNativeThunarNestedFileCellLabel(t *testing.T) {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
-	adapter := New()
+	adapter, err := NewBackend(DefaultBackendSelection())
+	if err != nil {
+		t.Fatal(err)
+	}
 	if err := adapter.Start(ctx); err != nil {
 		t.Fatal(err)
 	}
@@ -425,7 +448,10 @@ func TestNativeTreeCaptureDefunctAndShutdownInvalidation(t *testing.T) {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
-	adapter := New()
+	adapter, err := NewBackend(DefaultBackendSelection())
+	if err != nil {
+		t.Fatal(err)
+	}
 	if err := adapter.Start(ctx); err != nil {
 		t.Fatal(err)
 	}
@@ -468,7 +494,11 @@ func TestNativeTreeCaptureDefunctAndShutdownInvalidation(t *testing.T) {
 	if captured, err := tree.VisibleText(protected); err != nil || captured.Known || len(captured.Ranges) != 0 {
 		t.Fatalf("protected review text was captured: known=%v ranges=%d err=%v", captured.Known, len(captured.Ranges), err)
 	}
-	assertNativeBrailleRouting(t, ctx, adapter)
+	router, ok := adapter.(brailleRouter)
+	if !ok {
+		t.Fatalf("backend %T does not support braille routing", adapter)
+	}
+	assertNativeBrailleRouting(t, ctx, router)
 	pressTreeProbeKey(t, "t")
 	waitForSoundGeometry(t, ctx, adapter.Events())
 	waitForWindowName(t, ctx, "Cthulhu Tree Probe Text Changed")
@@ -801,7 +831,10 @@ func TestNativeGUITableScreenLockRecovery(t *testing.T) {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
 	defer cancel()
-	adapter := New()
+	adapter, err := NewBackend(DefaultBackendSelection())
+	if err != nil {
+		t.Fatal(err)
+	}
 	if err := adapter.Start(ctx); err != nil {
 		t.Fatal(err)
 	}
@@ -827,7 +860,13 @@ func TestNativeGUITableScreenLockRecovery(t *testing.T) {
 		}
 	}
 locked:
-	adapter.SetSecureInputActive(true)
+	secure, ok := adapter.(interface {
+		SetSecureInputActive(bool)
+	})
+	if !ok {
+		t.Fatalf("backend %T does not support secure input toggling", adapter)
+	}
+	secure.SetSecureInputActive(true)
 	if _, err := adapter.CaptureDesktop(ctx); err == nil {
 		t.Fatal("desktop capture was allowed while locked")
 	}
@@ -837,7 +876,7 @@ locked:
 		t.Fatal("AT-SPI content escaped secure mode")
 	case <-time.After(100 * time.Millisecond):
 	}
-	adapter.SetSecureInputActive(false)
+	secure.SetSecureInputActive(false)
 	// The provider retains focus and need not emit any fresh focus event. Unlock
 	// must recover the current focused object without requiring another key.
 	for {

@@ -265,6 +265,7 @@ func (fetcher *GoSnapshotFetcher) FetchNode(ctx context.Context, id ObjectID, op
 		hasParent     bool
 		hasInterfaces bool
 		hasChildren   bool
+		parentID      ObjectID
 	)
 
 	if hasCache {
@@ -291,6 +292,10 @@ func (fetcher *GoSnapshotFetcher) FetchNode(ctx context.Context, id ObjectID, op
 		}
 		if cached.Has(CacheFieldParent) {
 			hasParent = true
+			pid := ObjectID{BusName: cached.Item.Parent.BusName, Path: string(cached.Item.Parent.Path)}
+			if pid.Valid() {
+				parentID = pid
+			}
 		}
 		if cached.Has(CacheFieldInterfaces) {
 			result.Interfaces = normalizeInterfaceList(cached.Item.Interfaces)
@@ -501,7 +506,13 @@ func (fetcher *GoSnapshotFetcher) FetchNode(ctx context.Context, id ObjectID, op
 			return result, serviceGone
 		}
 
-		fetcher.applyAttributes(&result.Snapshot, attributes)
+		hasExplicitSetPos := fetcher.applyAttributes(&result.Snapshot, attributes)
+
+		if !hasExplicitSetPos && (result.Snapshot.Role == "list item" || result.Snapshot.Role == "page tab") {
+			if err := fetcher.populateSetPosition(ctx, id, parentID, &result); err != nil {
+				return result, err
+			}
+		}
 
 		if !opts.SkipApplicationMetadata {
 			if err := fetcher.populateApplicationMetadata(ctx, id, &result); err != nil {
@@ -637,7 +648,9 @@ func (fetcher *GoSnapshotFetcher) FetchNode(ctx context.Context, id ObjectID, op
 		case coreParent:
 			// Parent is validated when present; root nodes may return empty refs.
 			if len(res.Values) == 1 {
-				_, _ = DecodeObjectReference(unwrapVariant(res.Values[0]))
+				if ref, decErr := DecodeObjectReference(unwrapVariant(res.Values[0])); decErr == nil && ref.Valid() {
+					parentID = ref.ObjectID()
+				}
 			}
 		case coreRole:
 			if len(res.Values) == 1 {
@@ -716,7 +729,7 @@ func (fetcher *GoSnapshotFetcher) FetchNode(ctx context.Context, id ObjectID, op
 	}
 
 	// Apply semantic attributes (heading level, live region/atomic, tags, etc.).
-	fetcher.applyAttributes(&result.Snapshot, attributes)
+	hasExplicitSetPos := fetcher.applyAttributes(&result.Snapshot, attributes)
 
 	// Defunct objects skip all optional interface queries and never emit
 	// application-metadata D-Bus calls, but may still reuse cached metadata.
@@ -725,6 +738,12 @@ func (fetcher *GoSnapshotFetcher) FetchNode(ctx context.Context, id ObjectID, op
 		fetcher.applyCachedApplicationMetadata(id.BusName, &result)
 		redactPasswordSnapshot(&result)
 		return result, nil
+	}
+
+	if !hasExplicitSetPos && (result.Snapshot.Role == "list item" || result.Snapshot.Role == "page tab") {
+		if err := fetcher.populateSetPosition(ctx, id, parentID, &result); err != nil {
+			return result, err
+		}
 	}
 
 	if !opts.SkipApplicationMetadata {
@@ -1344,9 +1363,87 @@ func computeUnnamedDocumentTextDigest(text string) [32]byte {
 	return sha256.Sum256([]byte(text))
 }
 
-func (fetcher *GoSnapshotFetcher) applyAttributes(snapshot *Snapshot, attributes map[string]string) {
+// populateSetPosition derives PositionInSet and SetSize from the parent
+// container for list items and page tabs when the provider omits explicit
+// posinset/setsize attributes, matching cthulhu_capture_set_position.
+func (fetcher *GoSnapshotFetcher) populateSetPosition(ctx context.Context, id, parentID ObjectID, result *GoNodeCaptureResult) error {
+	if !parentID.Valid() {
+		var parentCall [1]DBusCall
+		parentCall[0] = DBusCall{
+			BusName: id.BusName,
+			Path:    dbus.ObjectPath(id.Path),
+			Method:  dbusPropertiesGetMethod,
+			Args:    []any{ATSPIAccessibleIface, "Parent"},
+		}
+		res, err := fetcher.batch(ctx, id.BusName, parentCall[:], result, result.Generation)
+		if err != nil {
+			if errors.Is(err, ErrSnapshotGenerationMismatch) || ctx.Err() != nil {
+				return err
+			}
+			return nil
+		}
+		if len(res) != 1 || res[0].Err != nil || len(res[0].Values) != 1 {
+			return nil
+		}
+		ref, decErr := DecodeObjectReference(unwrapVariant(res[0].Values[0]))
+		if decErr != nil || !ref.Valid() {
+			return nil
+		}
+		parentID = ref.ObjectID()
+	}
+	if !parentID.Valid() || parentID.BusName != id.BusName {
+		return nil
+	}
+	parentPath := dbus.ObjectPath(parentID.Path)
+	var calls [3]DBusCall
+	calls[0] = DBusCall{BusName: id.BusName, Path: parentPath, Method: ATSPIAccessibleGetRole}
+	calls[1] = DBusCall{BusName: id.BusName, Path: parentPath, Method: dbusPropertiesGetMethod, Args: []any{ATSPIAccessibleIface, "ChildCount"}}
+	calls[2] = DBusCall{BusName: id.BusName, Path: dbus.ObjectPath(id.Path), Method: ATSPIAccessibleGetIndexInParent}
+	results, err := fetcher.batch(ctx, id.BusName, calls[:], result, result.Generation)
+	if err != nil {
+		if errors.Is(err, ErrSnapshotGenerationMismatch) || ctx.Err() != nil {
+			return err
+		}
+		return nil
+	}
+	if len(results) != 3 || results[0].Err != nil || results[1].Err != nil || results[2].Err != nil {
+		return nil
+	}
+	if len(results[0].Values) != 1 {
+		return nil
+	}
+	parentRoleCode, ok := results[0].Values[0].(uint32)
+	if !ok {
+		return nil
+	}
+	switch result.Snapshot.Role {
+	case "list item":
+		if parentRoleCode != ATSPIRoleList && parentRoleCode != ATSPIRoleListBox {
+			return nil
+		}
+	case "page tab":
+		if parentRoleCode != ATSPIRolePageTabList {
+			return nil
+		}
+	default:
+		return nil
+	}
+	count, ok := decodeInt32Property(results[1].Values)
+	if !ok || count <= 0 {
+		return nil
+	}
+	index, ok := decodeInt32Property(results[2].Values)
+	if !ok || index < 0 || index >= count {
+		return nil
+	}
+	result.Snapshot.PositionInSet = int(index) + 1
+	result.Snapshot.SetSize = int(count)
+	return nil
+}
+
+func (fetcher *GoSnapshotFetcher) applyAttributes(snapshot *Snapshot, attributes map[string]string) bool {
 	if len(attributes) == 0 {
-		return
+		return false
 	}
 	if tag, ok := attributes["tag"]; ok && tag != "" {
 		snapshot.HTMLTag = fetcher.sanitizeField(tag)
@@ -1395,8 +1492,10 @@ func (fetcher *GoSnapshotFetcher) applyAttributes(snapshot *Snapshot, attributes
 				snapshot.PositionInSet = pos
 				snapshot.SetSize = size
 			}
+			return true
 		}
 	}
+	return false
 }
 
 func applyStateSetToSnapshot(snapshot *Snapshot, states ATSPIStateSet) {

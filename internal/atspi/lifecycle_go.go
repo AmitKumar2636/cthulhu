@@ -28,6 +28,7 @@ const (
 	defaultGoCaptureTimeout    = 800 * time.Millisecond
 	defaultGoEnrichTimeout     = 250 * time.Millisecond
 	defaultGoIdleFlushInterval = 50 * time.Millisecond
+	maxGoRetainedFocus         = 16
 )
 
 // ErrGoAdapterStopped is returned when a capture is rejected or interrupted
@@ -115,9 +116,10 @@ type goAdapterRun struct {
 	selectedTabs    *GoSelectedBrowserTabs
 	refs            *GoReferenceTable
 
-	signalQueue chan goQueuedSignal
-	requests    chan goCaptureRequest
-	wg          sync.WaitGroup
+	signalQueue   chan goQueuedSignal
+	requests      chan goCaptureRequest
+	recoverUnlock chan struct{}
+	wg            sync.WaitGroup
 	readerDone  chan struct{}
 	ownerDone   chan struct{}
 	fgDone      chan struct{}
@@ -168,6 +170,8 @@ type GoAdapter struct {
 	activeDocument    ObjectID
 	selectedTabWindow ObjectID
 	navigationEcho    map[ObjectID]uint8
+	retainedFocus     []ObjectID
+	preLockFocus      *goPreLockFocus
 }
 
 var _ Backend = (*GoAdapter)(nil)
@@ -212,6 +216,7 @@ func NewGoAdapter(cfg GoAdapterConfig) *GoAdapter {
 		Filter:     adapter.filter.AllowEvent,
 		Invalidate: adapter.invalidateFromEvent,
 		Enrich:     adapter.enrichEvent,
+		IsSecure:   adapter.isSecureInputActive,
 	})
 	return adapter
 }
@@ -367,7 +372,59 @@ func (a *GoAdapter) lookupCachedSnapshotWithParent(id ObjectID) (Snapshot, Objec
 	return Snapshot{}, ObjectID{}, false
 }
 
+func (a *GoAdapter) retainFocusObject(id ObjectID) {
+	if a == nil || !id.Valid() {
+		return
+	}
+	a.stateMu.Lock()
+	for i, existing := range a.retainedFocus {
+		if existing == id {
+			if i != len(a.retainedFocus)-1 {
+				copy(a.retainedFocus[i:], a.retainedFocus[i+1:])
+				a.retainedFocus[len(a.retainedFocus)-1] = id
+			}
+			a.stateMu.Unlock()
+			return
+		}
+	}
+	if len(a.retainedFocus) >= maxGoRetainedFocus {
+		copy(a.retainedFocus, a.retainedFocus[1:])
+		a.retainedFocus[len(a.retainedFocus)-1] = id
+	} else {
+		a.retainedFocus = append(a.retainedFocus, id)
+	}
+	a.stateMu.Unlock()
+}
+
+func (a *GoAdapter) isRetainedDocumentObject(run *goAdapterRun, id ObjectID) bool {
+	if a == nil || !id.Valid() {
+		return false
+	}
+	a.stateMu.Lock()
+	for _, existing := range a.retainedFocus {
+		if existing == id {
+			a.stateMu.Unlock()
+			return true
+		}
+	}
+	activeDoc := a.activeDocument
+	a.stateMu.Unlock()
+	if activeDoc == id {
+		return true
+	}
+	if _, ok := a.lookupCachedEntry(id); ok {
+		return true
+	}
+	if run != nil && run.docSlots != nil && run.docSlots.RetainedDocumentRoot(id).Valid() {
+		return true
+	}
+	return false
+}
+
 func (a *GoAdapter) resolveGoDocumentRoot(ctx context.Context, run *goAdapterRun, focus ObjectID) (ObjectID, error) {
+	if !a.isRetainedDocumentObject(run, focus) {
+		return ObjectID{}, fmt.Errorf("%w: document focus bus %q path %q", ErrObjectNotFound, focus.BusName, focus.Path)
+	}
 	if snap, _, ok := a.lookupCachedSnapshotWithParent(focus); ok {
 		if snap.Defunct {
 			return ObjectID{}, fmt.Errorf("%w: %s", ErrDocumentRetired, focus.Path)
@@ -589,30 +646,43 @@ func (a *GoAdapter) enrichEvent(raw ATSPIEvent, ev *Event) {
 
 	// Fast path: reuse cached tree snapshot without any D-Bus I/O, except when
 	// selection/table focus on a container that may have children must resolve
-	// its live selected child from the provider.
+	// its live selected child from the provider, when a table cell event still
+	// lacks table coordinates/path, or when focus enters a non-password text
+	// control without caret/braille line data.
+	run := a.currentRun()
+	canFetchLive := run != nil && run.snapshotFetcher != nil && run.registry != nil &&
+		run.ctx.Err() == nil && !run.registry.IsProviderHung(id.BusName, time.Now())
+
+	var cachedSnapshot Snapshot
+	var hasCachedSnapshot bool
 	if cachedEntry, ok := a.lookupCachedEntry(id); ok {
 		cached := cachedEntry.snapshot
+		cachedSnapshot = cached
+		hasCachedSnapshot = true
 		mayRedirect := cachedEntry.canHaveChildren &&
 			(eventType == SelectionChangedEvent ||
 				((eventType == FocusEvent || eventType == FocusedStateEvent) && isTableRedirectCandidateRole(cached.Role)))
-		if !mayRedirect && eventType != CaretEvent {
+		needsTableEnrich := isTableContextEventType(eventType) && cached.Role == "table cell" &&
+			(!cached.TablePositionKnown || cached.TablePath == "")
+		needsBrailleEnrich := needsGoBrailleLineEnrich(eventType, ev.Detail1, cached) && !cached.TextCaretKnown
+		if !mayRedirect && eventType != CaretEvent && (!canFetchLive || (!needsTableEnrich && !needsBrailleEnrich)) {
 			mergeEnrichedSnapshot(&ev.Source, cached, eventType, ev.Detail1)
+			if eventType == FocusEvent || (eventType == FocusedStateEvent && ev.Detail1 != 0) || (eventType == WindowActivatedEvent && ev.Source.Focused) {
+				a.retainFocusObject(ev.Source.ID())
+			}
 			if !ev.Window.Valid() {
 				if winID, _, found := resolveGoEventWindow(*ev, ev.Source); found {
 					ev.Window = winID
 				}
 			}
+			a.populateGoEventWindowDescription(nil, nil, ev, false)
 			if cached.Role != "" {
 				return
 			}
 		}
 	}
 
-	run := a.currentRun()
-	if run == nil || run.snapshotFetcher == nil || run.registry == nil || run.ctx.Err() != nil {
-		return
-	}
-	if run.registry.IsProviderHung(id.BusName, time.Now()) {
+	if !canFetchLive {
 		return
 	}
 
@@ -625,25 +695,13 @@ func (a *GoAdapter) enrichEvent(raw ATSPIEvent, ev *Event) {
 		if cached, ok := a.lookupCachedSnapshot(id); ok {
 			mergeEnrichedSnapshot(&ev.Source, cached, eventType, ev.Detail1)
 		}
-		if run.textClient != nil && !isPasswordRole(ev.Source.Role) && !ev.Source.Defunct {
-			if rng, err := run.textClient.ReadLineAtCaret(enrichCtx, id, ev.Detail1); err == nil && !a.isSecureInputActive() {
-				line := expandGoDocumentText(enrichCtx, run, id, ev.Source, DocumentCaretText{
-					Start:   int(rng.Start),
-					End:     int(rng.End),
-					Text:    rng.Text,
-					RawText: rng.Text,
-				})
-				ev.Source.BrailleLine = line.RawText
-				ev.Source.BrailleLineStart = line.Start
-				ev.Source.Text = line.Text
-				ev.Source.TextCaretKnown = true
-			}
-		}
+		a.enrichGoBrailleLine(enrichCtx, run, id, ev, ev.Detail1)
 		if !ev.Window.Valid() {
 			if winID, _, found := resolveGoEventWindow(*ev, ev.Source); found {
 				ev.Window = winID
 			}
 		}
+		a.populateGoEventWindowDescription(enrichCtx, run, ev, true)
 		return
 	}
 	res, err := run.snapshotFetcher.FetchNode(enrichCtx, id, GoSnapshotOptions{
@@ -668,6 +726,7 @@ func (a *GoAdapter) enrichEvent(raw ATSPIEvent, ev *Event) {
 			IncludeDocumentMetadata: true,
 		})
 		if childErr == nil && !a.isSecureInputActive() {
+			origSource := ev.Source
 			ev.Source = Snapshot{BusName: childID.BusName, Path: childID.Path}
 			if ev.Source.ApplicationPID == 0 && res.Snapshot.ApplicationPID > 0 {
 				ev.Source.ApplicationPID = res.Snapshot.ApplicationPID
@@ -676,6 +735,29 @@ func (a *GoAdapter) enrichEvent(raw ATSPIEvent, ev *Event) {
 				ev.Source.ApplicationProcess = res.Snapshot.ApplicationProcess
 			}
 			mergeEnrichedSnapshot(&ev.Source, childRes.Snapshot, eventType, ev.Detail1)
+			if len(ev.Source.BrailleContext) == 0 || len(ev.Source.SpeechContext) == 0 {
+				cachedChild, hasChild := a.lookupCachedSnapshot(childID)
+				if len(ev.Source.BrailleContext) == 0 {
+					switch {
+					case hasChild && len(cachedChild.BrailleContext) > 0:
+						ev.Source.BrailleContext = cachedChild.BrailleContext
+					case len(origSource.BrailleContext) > 0:
+						ev.Source.BrailleContext = origSource.BrailleContext
+					case hasCachedSnapshot && len(cachedSnapshot.BrailleContext) > 0:
+						ev.Source.BrailleContext = cachedSnapshot.BrailleContext
+					}
+				}
+				if len(ev.Source.SpeechContext) == 0 {
+					switch {
+					case hasChild && len(cachedChild.SpeechContext) > 0:
+						ev.Source.SpeechContext = cachedChild.SpeechContext
+					case len(origSource.SpeechContext) > 0:
+						ev.Source.SpeechContext = origSource.SpeechContext
+					case hasCachedSnapshot && len(cachedSnapshot.SpeechContext) > 0:
+						ev.Source.SpeechContext = cachedSnapshot.SpeechContext
+					}
+				}
+			}
 			if !ev.Source.Defunct && ev.Source.Role == "table cell" && ev.Source.Name == "" {
 				remaining := 20
 				if label := a.goTableCellLabel(enrichCtx, run, childID, 0, &remaining); label != "" {
@@ -683,15 +765,30 @@ func (a *GoAdapter) enrichEvent(raw ATSPIEvent, ev *Event) {
 				}
 			}
 			a.enrichGoTableContext(enrichCtx, run, eventType, childID, ev)
+			if needsGoBrailleLineEnrich(eventType, ev.Detail1, ev.Source) {
+				a.enrichGoBrailleLine(enrichCtx, run, childID, ev, -1)
+			}
+			if eventType == FocusEvent || (eventType == FocusedStateEvent && ev.Detail1 != 0) || (eventType == WindowActivatedEvent && ev.Source.Focused) {
+				a.retainFocusObject(ev.Source.ID())
+			}
 			if !ev.Window.Valid() {
 				if winID, _, found := resolveGoEventWindow(*ev, ev.Source); found {
 					ev.Window = winID
 				}
 			}
+			a.populateGoEventWindowDescription(enrichCtx, run, ev, true)
 			return
 		}
 	}
 	mergeEnrichedSnapshot(&ev.Source, res.Snapshot, eventType, ev.Detail1)
+	if hasCachedSnapshot {
+		if len(ev.Source.BrailleContext) == 0 && len(cachedSnapshot.BrailleContext) > 0 {
+			ev.Source.BrailleContext = cachedSnapshot.BrailleContext
+		}
+		if len(ev.Source.SpeechContext) == 0 && len(cachedSnapshot.SpeechContext) > 0 {
+			ev.Source.SpeechContext = cachedSnapshot.SpeechContext
+		}
+	}
 	if !ev.Source.Defunct && ev.Source.Role == "table cell" && ev.Source.Name == "" {
 		remaining := 20
 		if label := a.goTableCellLabel(enrichCtx, run, id, 0, &remaining); label != "" {
@@ -699,11 +796,89 @@ func (a *GoAdapter) enrichEvent(raw ATSPIEvent, ev *Event) {
 		}
 	}
 	a.enrichGoTableContext(enrichCtx, run, eventType, id, ev)
+	if needsGoBrailleLineEnrich(eventType, ev.Detail1, ev.Source) {
+		a.enrichGoBrailleLine(enrichCtx, run, id, ev, -1)
+	}
+	if eventType == FocusEvent || (eventType == FocusedStateEvent && ev.Detail1 != 0) || (eventType == WindowActivatedEvent && ev.Source.Focused) {
+		a.retainFocusObject(ev.Source.ID())
+	}
 	if !ev.Window.Valid() {
 		if winID, _, found := resolveGoEventWindow(*ev, ev.Source); found {
 			ev.Window = winID
 		}
 	}
+	a.populateGoEventWindowDescription(enrichCtx, run, ev, true)
+}
+
+func (a *GoAdapter) populateGoEventWindowDescription(ctx context.Context, run *goAdapterRun, ev *Event, allowDBus bool) {
+	if ev == nil || ev.ForegroundMismatch || ev.WindowDescription != "" {
+		return
+	}
+	if ev.Type != WindowActivatedEvent && ev.Source.Role != "table" && ev.Source.Role != "table cell" {
+		return
+	}
+	for _, anc := range ev.Source.BrailleContext {
+		if isGoWindowRole(anc.Role) && anc.Description != "" {
+			ev.WindowDescription = sanitizeSnapshotField(anc.Description)
+			return
+		}
+	}
+	if !ev.Window.Valid() {
+		if !allowDBus || ctx == nil || run == nil || run.registry == nil || ctx.Err() != nil {
+			return
+		}
+		if winID := a.resolveGoWindowAncestor(ctx, run, ev.Source.ID()); winID.Valid() {
+			ev.Window = winID
+		} else {
+			return
+		}
+	}
+	if winSnap, ok := a.lookupCachedSnapshot(ev.Window); ok && winSnap.Description != "" {
+		ev.WindowDescription = sanitizeSnapshotField(winSnap.Description)
+		return
+	}
+	if !allowDBus || ctx == nil || run == nil || run.registry == nil || ctx.Err() != nil {
+		return
+	}
+	if values, _, err := run.registry.CallProvider(ctx, ev.Window.BusName, DBusCall{
+		BusName: ev.Window.BusName,
+		Path:    dbus.ObjectPath(ev.Window.Path),
+		Method:  dbusPropertiesGetMethod,
+		Args:    []any{ATSPIAccessibleIface, "Description"},
+	}, a.captureTimeout()); err == nil {
+		if desc, ok := decodeStringProperty(values); ok && desc != "" {
+			ev.WindowDescription = sanitizeSnapshotField(desc)
+		}
+	}
+}
+
+func (a *GoAdapter) resolveGoWindowAncestor(ctx context.Context, run *goAdapterRun, start ObjectID) ObjectID {
+	if !start.Valid() || ctx == nil || run == nil || run.registry == nil || ctx.Err() != nil {
+		return ObjectID{}
+	}
+	seen := make(map[ObjectID]bool, 16)
+	current := start
+	var windowID ObjectID
+	timeout := a.captureTimeout()
+	for depth := 0; depth < 64 && ctx.Err() == nil; depth++ {
+		if !current.Valid() || current.Path == atspiNullObjectPath || seen[current] {
+			break
+		}
+		seen[current] = true
+		parent, err := readAncestorParent(ctx, run.registry, nil, timeout, current.BusName, dbus.ObjectPath(current.Path))
+		if err != nil || !parent.Valid() || parent.Path == atspiNullObjectPath || seen[parent] {
+			break
+		}
+		role, err := readAncestorRole(ctx, run.registry, nil, timeout, parent.BusName, dbus.ObjectPath(parent.Path))
+		if err != nil || role == "" || role == "invalid" || role == "application" {
+			break
+		}
+		if isGoWindowRole(role) {
+			windowID = parent
+		}
+		current = parent
+	}
+	return windowID
 }
 
 func isTableContextEventType(eventType string) bool {
@@ -715,9 +890,86 @@ func isTableContextEventType(eventType string) bool {
 	}
 }
 
+func needsGoBrailleLineEnrich(eventType string, detail1 int, snap Snapshot) bool {
+	if eventType != FocusEvent && (eventType != FocusedStateEvent || detail1 == 0) {
+		return false
+	}
+	if snap.Defunct || isPasswordRole(snap.Role) {
+		return false
+	}
+	if snap.Editable {
+		return true
+	}
+	switch snap.Role {
+	case "text", "entry", "terminal":
+		return true
+	default:
+		return false
+	}
+}
+
+func (a *GoAdapter) enrichGoBrailleLine(ctx context.Context, run *goAdapterRun, id ObjectID, ev *Event, caretOffset int) {
+	if ev == nil {
+		return
+	}
+	a.enrichGoBrailleLineSnapshot(ctx, run, id, &ev.Source, caretOffset)
+}
+
+func (a *GoAdapter) enrichGoBrailleLineSnapshot(ctx context.Context, run *goAdapterRun, id ObjectID, snap *Snapshot, caretOffset int) {
+	if a == nil || run == nil || run.textClient == nil || snap == nil || ctx == nil {
+		return
+	}
+	if snap.Defunct || isPasswordRole(snap.Role) || a.isSecureInputActive() || ctx.Err() != nil {
+		return
+	}
+	if caretOffset < 0 {
+		offset, err := run.textClient.GetCaretOffset(ctx, id)
+		if err != nil || offset < 0 || a.isSecureInputActive() {
+			return
+		}
+		caretOffset = offset
+	}
+	rng, err := run.textClient.ReadLineAtCaret(ctx, id, caretOffset)
+	if err != nil || a.isSecureInputActive() {
+		return
+	}
+	rawRunes := []rune(rng.Text)
+	rel := caretOffset - int(rng.Start)
+	if rel < 0 {
+		rel = 0
+	} else if rel > len(rawRunes) {
+		rel = len(rawRunes)
+	}
+	beforeCaret := string(rawRunes[:rel])
+	captureBrailleLine(snap, rng.Text, beforeCaret, int(rng.Start))
+	line := expandGoDocumentText(ctx, run, id, *snap, DocumentCaretText{
+		Start:   int(rng.Start),
+		End:     int(rng.End),
+		Text:    rng.Text,
+		RawText: rng.Text,
+	})
+	snap.Text = line.Text
+	snap.TextCaretKnown = true
+}
+
 func (a *GoAdapter) enrichGoTableContext(ctx context.Context, run *goAdapterRun, eventType string, id ObjectID, ev *Event) {
 	if ev == nil || ev.Source.Defunct || ev.Source.Role != "table cell" || !isTableContextEventType(eventType) || ctx.Err() != nil {
 		return
+	}
+	if !ev.Source.TablePositionKnown {
+		if spanValues, _, err := run.registry.CallProvider(ctx, id.BusName, DBusCall{
+			BusName: id.BusName,
+			Path:    dbus.ObjectPath(id.Path),
+			Method:  ATSPITableCellIface + ".GetRowColumnSpan",
+		}, a.captureTimeout()); err == nil {
+			if row, col, rSpan, cSpan, ok := decodeRowColumnSpan(spanValues); ok {
+				ev.Source.TableRowIndex = int(row)
+				ev.Source.TableColumnIndex = int(col)
+				ev.Source.TableRowSpan = int(rSpan)
+				ev.Source.TableColumnSpan = int(cSpan)
+				ev.Source.TablePositionKnown = row >= 0 && col >= 0 && rSpan > 0 && cSpan > 0
+			}
+		}
 	}
 	var tableID ObjectID
 	if values, _, err := run.registry.CallProvider(ctx, id.BusName, DBusCall{
@@ -733,6 +985,16 @@ func (a *GoAdapter) enrichGoTableContext(ctx context.Context, run *goAdapterRun,
 	if !tableID.Valid() && ev.OriginPath != "" && ev.OriginPath != id.Path {
 		if originID := NewObjectID(id.BusName, ev.OriginPath); originID.Valid() {
 			tableID = originID
+		}
+	}
+	if !tableID.Valid() {
+		for _, anc := range ev.Source.BrailleContext {
+			if isTableRedirectCandidateRole(anc.Role) {
+				if ancID := anc.ID(); ancID.Valid() {
+					tableID = ancID
+					break
+				}
+			}
 		}
 	}
 	if !tableID.Valid() {
@@ -1295,6 +1557,7 @@ func (a *GoAdapter) Start(ctx context.Context) error {
 		refs:            NewGoReferenceTable(),
 		signalQueue:     make(chan goQueuedSignal, a.cfg.SignalBuffer),
 		requests:        make(chan goCaptureRequest, 4),
+		recoverUnlock:   make(chan struct{}, 1),
 		readerDone:      make(chan struct{}),
 		ownerDone:       make(chan struct{}),
 	}
@@ -1342,6 +1605,8 @@ func (a *GoAdapter) Stop(ctx context.Context) error {
 	a.activeDocument = ObjectID{}
 	a.selectedTabWindow = ObjectID{}
 	clear(a.navigationEcho)
+	a.retainedFocus = nil
+	a.preLockFocus = nil
 	a.stateMu.Unlock()
 	a.echoFocus.Store(nil)
 	a.libreOfficeHeaders.reset()
@@ -1421,6 +1686,11 @@ func (a *GoAdapter) runSignalReader(run *goAdapterRun) {
 			if sig == nil {
 				continue
 			}
+			if a.isSecureInputActive() {
+				if iface, _, ok := splitDBusMember(sig.Name); !ok || (iface != DBusDaemonInterface && iface != CacheInterface) {
+					continue
+				}
+			}
 			var epoch uint64
 			if a.dispatcher != nil {
 				epoch = a.dispatcher.SecureEpoch()
@@ -1469,6 +1739,9 @@ func (a *GoAdapter) runOwner(run *goAdapterRun) {
 			return
 		case req := <-run.requests:
 			a.handleCaptureRequest(run, req)
+			armIdle()
+		case <-run.recoverUnlock:
+			a.recoverGoForeground(run)
 			armIdle()
 		case item := <-run.signalQueue:
 			a.handleSignalOnOwner(run, item)
@@ -1523,6 +1796,9 @@ func (a *GoAdapter) handleSignalOnOwner(run *goAdapterRun, item goQueuedSignal) 
 			return
 		}
 	}
+	if a.isSecureInputActive() {
+		return
+	}
 	if a.cfg.HandleSignal != nil {
 		a.cfg.HandleSignal(sig)
 		return
@@ -1530,6 +1806,194 @@ func (a *GoAdapter) handleSignalOnOwner(run *goAdapterRun, item goQueuedSignal) 
 	if a.dispatcher != nil {
 		_, _, _ = a.dispatcher.DispatchSignal(sig, item.epoch)
 	}
+}
+
+func (a *GoAdapter) recoverGoForeground(run *goAdapterRun) {
+	if a == nil || run == nil || run.registry == nil || run.snapshotFetcher == nil || a.dispatcher == nil {
+		return
+	}
+	if a.isSecureInputActive() || run.ctx.Err() != nil {
+		return
+	}
+	state := a.Foreground()
+	if !state.Client.Known || state.Client.Window == 0 || state.Client.PID <= 0 {
+		return
+	}
+	secureEpoch := a.dispatcher.SecureEpoch()
+	ctx, cancel := context.WithTimeout(run.ctx, a.captureTimeout())
+	defer cancel()
+
+	desktopVals, _, err := run.registry.CallProvider(ctx, ATSPIRegistryBusName, DBusCall{
+		BusName: ATSPIRegistryBusName,
+		Path:    dbus.ObjectPath(ATSPIRootPath),
+		Method:  ATSPIAccessibleGetChildren,
+	}, a.captureTimeout())
+	if err != nil || len(desktopVals) != 1 || a.isSecureInputActive() {
+		return
+	}
+	appRefs, err := DecodeObjectReferences(desktopVals[0])
+	if err != nil {
+		return
+	}
+	for i := 0; i < len(appRefs) && i < 128 && ctx.Err() == nil; i++ {
+		appID := appRefs[i].ObjectID()
+		if !appID.Valid() || appID.Path == atspiNullObjectPath {
+			continue
+		}
+		if run.transport.Shared == nil {
+			continue
+		}
+		pidVals, pidErr := run.transport.Shared.Call(ctx, DBusCall{
+			BusName: DBusDaemonBusName,
+			Path:    dbus.ObjectPath(DBusDaemonPath),
+			Method:  DBusDaemonInterface + ".GetConnectionUnixProcessID",
+			Args:    []any{appID.BusName},
+		})
+		if pidErr != nil || len(pidVals) != 1 {
+			continue
+		}
+		pid, ok := unwrapVariant(pidVals[0]).(uint32)
+		if !ok || int(pid) != state.Client.PID {
+			continue
+		}
+		winVals, _, winErr := run.registry.CallProvider(ctx, appID.BusName, DBusCall{
+			BusName: appID.BusName,
+			Path:    dbus.ObjectPath(appID.Path),
+			Method:  ATSPIAccessibleGetChildren,
+		}, a.captureTimeout())
+		if winErr != nil || len(winVals) != 1 {
+			continue
+		}
+		winRefs, err := DecodeObjectReferences(winVals[0])
+		if err != nil {
+			continue
+		}
+		for j := 0; j < len(winRefs) && j < 128 && ctx.Err() == nil; j++ {
+			winID := winRefs[j].ObjectID()
+			if !winID.Valid() || winID.Path == atspiNullObjectPath {
+				continue
+			}
+			winRole, rErr := readAncestorRole(ctx, run.registry, nil, a.captureTimeout(), winID.BusName, dbus.ObjectPath(winID.Path))
+			if rErr != nil || !isGoWindowRole(winRole) {
+				continue
+			}
+			winStateVals, _, sErr := run.registry.CallProvider(ctx, winID.BusName, DBusCall{
+				BusName: winID.BusName,
+				Path:    dbus.ObjectPath(winID.Path),
+				Method:  ATSPIAccessibleGetState,
+			}, a.captureTimeout())
+			if sErr != nil {
+				continue
+			}
+			winStates, dErr := DecodeStateSetValues(winStateVals)
+			if dErr != nil || !winStates.Has(ATSPIStateActive) {
+				continue
+			}
+			targetID := a.findGoFocusedDescendant(ctx, run, winID)
+			if !targetID.Valid() {
+				targetID = winID
+			}
+			targetRes, tErr := run.snapshotFetcher.FetchNode(ctx, targetID, GoSnapshotOptions{
+				SkipChildren:            true,
+				IncludeBounds:           false,
+				IncludeText:             false,
+				IncludeActions:          false,
+				IncludeDocumentMetadata: true,
+			})
+			if tErr != nil || a.isSecureInputActive() {
+				return
+			}
+			if childID, redirected := a.resolveGoEventTarget(ctx, run, FocusEvent, targetID, targetRes); redirected {
+				if childRes, cErr := run.snapshotFetcher.FetchNode(ctx, childID, GoSnapshotOptions{
+					SkipChildren:            true,
+					IncludeBounds:           false,
+					IncludeText:             false,
+					IncludeActions:          false,
+					IncludeDocumentMetadata: true,
+				}); cErr == nil && !a.isSecureInputActive() {
+					targetID = childID
+					targetRes = childRes
+				}
+			}
+			snap := targetRes.Snapshot
+			if isPasswordRole(snap.Role) || snap.Editable {
+				snap.Name = ""
+				snap.Text = ""
+				snap.ValueText = ""
+				snap.SelectionText = ""
+				snap.BrailleLine = ""
+				snap.TextCaretKnown = false
+			}
+			ev := NewEvent(WindowActivatedEvent, snap)
+			ev.Window = winID
+			ev.OriginPath = winID.Path
+			ev.Foreground = a.Foreground()
+			if !ev.Source.Defunct && ev.Source.Role == "table cell" && ev.Source.Name == "" {
+				remaining := 20
+				if label := a.goTableCellLabel(ctx, run, targetID, 0, &remaining); label != "" {
+					ev.Source.Name = sanitizeSnapshotField(label)
+				}
+			}
+			a.enrichGoTableContext(ctx, run, WindowActivatedEvent, targetID, &ev)
+			a.populateGoEventWindowDescription(ctx, run, &ev, true)
+
+			a.dispatcher.mu.Lock()
+			if !a.isSecureInputActive() && secureEpoch == a.dispatcher.secureEpoch.Load() {
+				a.dispatcher.enqueueLocked(ev)
+			}
+			a.dispatcher.mu.Unlock()
+			return
+		}
+	}
+}
+
+func (a *GoAdapter) findGoFocusedDescendant(ctx context.Context, run *goAdapterRun, root ObjectID) ObjectID {
+	type queueItem struct {
+		id    ObjectID
+		depth int
+	}
+	queue := []queueItem{{id: root, depth: 0}}
+	seen := map[ObjectID]bool{root: true}
+	var best ObjectID
+	timeout := a.captureTimeout()
+	for len(queue) > 0 && len(seen) < 256 && ctx.Err() == nil {
+		item := queue[0]
+		queue = queue[1:]
+		stateVals, _, sErr := run.registry.CallProvider(ctx, item.id.BusName, DBusCall{
+			BusName: item.id.BusName,
+			Path:    dbus.ObjectPath(item.id.Path),
+			Method:  ATSPIAccessibleGetState,
+		}, timeout)
+		if sErr == nil {
+			if states, dErr := DecodeStateSetValues(stateVals); dErr == nil && states.Has(ATSPIStateFocused) {
+				best = item.id
+			}
+		}
+		if item.depth >= 12 {
+			continue
+		}
+		childVals, _, cErr := run.registry.CallProvider(ctx, item.id.BusName, DBusCall{
+			BusName: item.id.BusName,
+			Path:    dbus.ObjectPath(item.id.Path),
+			Method:  ATSPIAccessibleGetChildren,
+		}, timeout)
+		if cErr != nil || len(childVals) != 1 {
+			continue
+		}
+		refs, err := DecodeObjectReferences(childVals[0])
+		if err != nil {
+			continue
+		}
+		for i := 0; i < len(refs) && i < 64 && len(seen) < 256; i++ {
+			cid := refs[i].ObjectID()
+			if !cid.Valid() || cid.Path == atspiNullObjectPath || seen[cid] {
+				continue
+			}
+			seen[cid] = true
+			queue = append(queue, queueItem{id: cid, depth: item.depth + 1})
+		}
+	}
+	return best
 }
 
 func (a *GoAdapter) drainSignalsSlice(run *goAdapterRun, ctx context.Context) bool {
@@ -1691,7 +2155,19 @@ func (a *GoAdapter) handleCaptureRequest(run *goAdapterRun, req goCaptureRequest
 	if prevTree != nil && (isDocument || prevReviewBus == req.reviewBus) {
 		if prevRoot, err := prevTree.Root(); err == nil && prevRoot.ID() == captureRoot {
 			previous = CachedNodesFromTree(prevTree)
-			isSettled = IsChildrenSettledChecker(prevTree)
+			settled := IsChildrenSettledChecker(prevTree)
+			if req.kind == goCaptureDesktop && settled != nil {
+				// Always refresh the desktop root's direct child list so newly
+				// registered applications appear even if a registry signal was missed.
+				isSettled = func(id ObjectID) bool {
+					if id == captureRoot {
+						return false
+					}
+					return settled(id)
+				}
+			} else {
+				isSettled = settled
+			}
 		}
 	}
 
@@ -1783,12 +2259,17 @@ func (a *GoAdapter) submitCapture(ctx context.Context, kind goCaptureKind, root 
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
+	reqCtx, cancel, err := a.secureRequestContext(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer cancel()
 	run := a.currentRun()
 	if run == nil {
 		return nil, fmt.Errorf("capture AT-SPI %s: %w", captureName, ErrGoAdapterStopped)
 	}
 	req := goCaptureRequest{
-		ctx:        ctx,
+		ctx:        reqCtx,
 		kind:       kind,
 		root:       root,
 		reviewBus:  reviewBus,
@@ -1799,16 +2280,31 @@ func (a *GoAdapter) submitCapture(ctx context.Context, kind goCaptureKind, root 
 	case run.requests <- req:
 	case <-run.ctx.Done():
 		return nil, fmt.Errorf("capture AT-SPI %s: %w", captureName, ErrGoAdapterStopped)
-	case <-ctx.Done():
-		return nil, ctx.Err()
+	case <-reqCtx.Done():
+		if a.isSecureInputActive() {
+			return nil, ErrSecureInputActive
+		}
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		return nil, reqCtx.Err()
 	}
 	select {
 	case res := <-req.result:
+		if a.isSecureInputActive() {
+			return nil, ErrSecureInputActive
+		}
 		return res.tree, res.err
 	case <-run.ctx.Done():
 		return nil, fmt.Errorf("capture AT-SPI %s: %w", captureName, ErrGoAdapterStopped)
-	case <-ctx.Done():
-		return nil, ctx.Err()
+	case <-reqCtx.Done():
+		if a.isSecureInputActive() {
+			return nil, ErrSecureInputActive
+		}
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		return nil, reqCtx.Err()
 	}
 }
 
@@ -1954,6 +2450,7 @@ func (a *GoAdapter) ResetSecureState() {
 	a.activeDocument = ObjectID{}
 	a.selectedTabWindow = ObjectID{}
 	clear(a.navigationEcho)
+	a.retainedFocus = nil
 	a.stateMu.Unlock()
 
 	if hadTree {

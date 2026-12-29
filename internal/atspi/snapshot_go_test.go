@@ -1117,3 +1117,145 @@ func TestGoSnapshotConcurrentFetch(t *testing.T) {
 		t.Fatalf("warm wave made extra ToolkitName calls: got %d, want %d", got, coldToolkitCalls)
 	}
 }
+
+func TestGoSnapshotSetPositionFallbackAndExplicitGuard(t *testing.T) {
+	const bus = ":1.42"
+	tests := []struct {
+		name         string
+		roleCode     uint32
+		roleName     string
+		parentRole   uint32
+		parentCount  int32
+		indexInPar   int32
+		attrs        map[string]string
+		wantPosition int
+		wantSize     int
+	}{
+		{
+			name:         "list item in list derives position",
+			roleCode:     ATSPIRoleListItem,
+			roleName:     "list item",
+			parentRole:   ATSPIRoleList,
+			parentCount:  7,
+			indexInPar:   0,
+			wantPosition: 1,
+			wantSize:     7,
+		},
+		{
+			name:         "list item in list box derives position",
+			roleCode:     ATSPIRoleListItem,
+			roleName:     "list item",
+			parentRole:   ATSPIRoleListBox,
+			parentCount:  7,
+			indexInPar:   1,
+			wantPosition: 2,
+			wantSize:     7,
+		},
+		{
+			name:         "page tab in page tab list derives position",
+			roleCode:     ATSPIRolePageTab,
+			roleName:     "page tab",
+			parentRole:   ATSPIRolePageTabList,
+			parentCount:  5,
+			indexInPar:   2,
+			wantPosition: 3,
+			wantSize:     5,
+		},
+		{
+			name:         "explicit invalid posinset prevents fallback",
+			roleCode:     ATSPIRoleListItem,
+			roleName:     "list item",
+			parentRole:   ATSPIRoleList,
+			parentCount:  7,
+			indexInPar:   0,
+			attrs:        map[string]string{"posinset": "-1"},
+			wantPosition: 0,
+			wantSize:     0,
+		},
+		{
+			name:         "explicit partial setsize prevents fallback",
+			roleCode:     ATSPIRoleListItem,
+			roleName:     "list item",
+			parentRole:   ATSPIRoleList,
+			parentCount:  7,
+			indexInPar:   0,
+			attrs:        map[string]string{"setsize": "7"},
+			wantPosition: 0,
+			wantSize:     0,
+		},
+		{
+			name:         "list item in non-list parent stays unknown",
+			roleCode:     ATSPIRoleListItem,
+			roleName:     "list item",
+			parentRole:   ATSPIRolePanel,
+			parentCount:  7,
+			indexInPar:   0,
+			wantPosition: 0,
+			wantSize:     0,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			parentID := NewObjectID(bus, "/org/a11y/atspi/accessible/parent")
+			itemID := NewObjectID(bus, "/org/a11y/atspi/accessible/item")
+			caller := &snapshotFakeCaller{
+				handle: func(ctx context.Context, call DBusCall) ([]any, error) {
+					switch call.Path {
+					case dbus.ObjectPath(parentID.Path):
+						switch call.Method {
+						case ATSPIAccessibleGetRole:
+							return []any{tc.parentRole}, nil
+						case dbusPropertiesGetMethod:
+							if len(call.Args) == 2 && call.Args[1] == "ChildCount" {
+								return []any{dbus.MakeVariant(tc.parentCount)}, nil
+							}
+						}
+					case dbus.ObjectPath(itemID.Path):
+						switch call.Method {
+						case dbusPropertiesGetMethod:
+							if len(call.Args) == 2 {
+								switch call.Args[1] {
+								case "Name":
+									return []any{dbus.MakeVariant("Persistent control")}, nil
+								case "Description":
+									return []any{dbus.MakeVariant("")}, nil
+								case "ChildCount":
+									return []any{dbus.MakeVariant(int32(0))}, nil
+								case "Parent":
+									return []any{dbus.MakeVariant([]any{bus, dbus.ObjectPath(parentID.Path)})}, nil
+								}
+							}
+						case ATSPIAccessibleGetRole:
+							return []any{tc.roleCode}, nil
+						case ATSPIAccessibleGetRoleName:
+							return []any{tc.roleName}, nil
+						case ATSPIAccessibleGetState:
+							return []any{encodeTestStateWords(ATSPIStateVisible, ATSPIStateShowing)}, nil
+						case ATSPIAccessibleGetAttributes:
+							return []any{tc.attrs}, nil
+						case ATSPIAccessibleGetInterfaces:
+							return []any{[]string{ATSPIAccessibleIface}}, nil
+						case ATSPIAccessibleGetIndexInParent:
+							return []any{tc.indexInPar}, nil
+						}
+					}
+					return nil, dbus.Error{Name: "org.freedesktop.DBus.Error.UnknownMethod", Body: []any{"unhandled"}}
+				},
+			}
+
+			fetcher, _ := newSnapshotTestFetcher(t, caller)
+			res, err := fetcher.FetchNode(context.Background(), itemID, GoSnapshotOptions{
+				SkipChildren:            true,
+				SkipApplicationMetadata: true,
+			})
+			if err != nil {
+				t.Fatalf("FetchNode failed: %v", err)
+			}
+			if res.Snapshot.PositionInSet != tc.wantPosition || res.Snapshot.SetSize != tc.wantSize {
+				t.Fatalf("PositionInSet=%d SetSize=%d, want %d of %d",
+					res.Snapshot.PositionInSet, res.Snapshot.SetSize, tc.wantPosition, tc.wantSize)
+			}
+		})
+	}
+}

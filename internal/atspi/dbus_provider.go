@@ -80,7 +80,7 @@ type providerRecord struct {
 	routeCaller      DBusCaller
 	closeRoute       func() error
 	routeResolvedFor uint64
-	resolveMutex     sync.Mutex
+	resolveLock      chan struct{}
 
 	capabilities    map[string]InterfaceCapability
 	interfacesKnown bool
@@ -155,6 +155,7 @@ func newProviderRecord(busName string, generation uint64) *providerRecord {
 		busName:      busName,
 		generation:   generation,
 		alive:        true,
+		resolveLock:  make(chan struct{}, 1),
 		capabilities: make(map[string]InterfaceCapability),
 		interfaces:   make(map[string]struct{}),
 	}
@@ -192,6 +193,8 @@ func (registry *ProviderRegistry) ensureRecordLocked(busName string) *providerRe
 	if record == nil {
 		record = newProviderRecord(busName, 1)
 		registry.providers[busName] = record
+	} else if record.resolveLock == nil {
+		record.resolveLock = make(chan struct{}, 1)
 	}
 	return record
 }
@@ -444,10 +447,18 @@ func (registry *ProviderRegistry) ResolveRoute(ctx context.Context, busName stri
 		return ProviderRoute{}, errors.New("AT-SPI provider registry is closed")
 	}
 	record := registry.ensureRecordLocked(busName)
+	resolveLock := record.resolveLock
 	registry.mu.Unlock()
 
-	record.resolveMutex.Lock()
-	defer record.resolveMutex.Unlock()
+	if err := ctx.Err(); err != nil {
+		return ProviderRoute{}, err
+	}
+	select {
+	case resolveLock <- struct{}{}:
+	case <-ctx.Done():
+		return ProviderRoute{}, ctx.Err()
+	}
+	defer func() { <-resolveLock }()
 
 	for {
 		if err := ctx.Err(); err != nil {

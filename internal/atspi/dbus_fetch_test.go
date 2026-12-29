@@ -7,7 +7,10 @@ package atspi
 import (
 	"context"
 	"errors"
+	"net"
+	"path/filepath"
 	"reflect"
+	"runtime"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -695,4 +698,99 @@ func TestDialP2PConnectionSurvivesContextCancel(t *testing.T) {
 	if len(names) == 0 {
 		t.Fatal("ListNames returned empty list")
 	}
+}
+
+func TestDialP2PParseUnixAddress(t *testing.T) {
+	cases := []struct {
+		name    string
+		address string
+		want    string
+		wantOK  bool
+	}{
+		{"path", "unix:path=/run/user/1000/at-spi/bus_0", "/run/user/1000/at-spi/bus_0", true},
+		{"path with guid", "unix:guid=deadbeef,path=/tmp/cthulhu%20bus.sock", "/tmp/cthulhu bus.sock", true},
+		{"abstract", "unix:abstract=/tmp/dbus-xyz,guid=abc123", "@/tmp/dbus-xyz", true},
+		{"empty path", "unix:path=", "", false},
+		{"empty abstract", "unix:abstract=", "", false},
+		{"multi address fallback", "unix:path=/tmp/a;unix:path=/tmp/b", "", false},
+		{"tcp fallback", "tcp:host=127.0.0.1,port=1234", "", false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got, ok := parseUnixDBusAddress(tc.address)
+			if ok != tc.wantOK || got != tc.want {
+				t.Fatalf("parseUnixDBusAddress(%q) = (%q, %v), want (%q, %v)", tc.address, got, ok, tc.want, tc.wantOK)
+			}
+		})
+	}
+}
+
+func TestDialP2PStalledUnixSocketNoGoroutineLeak(t *testing.T) {
+	socketPath := filepath.Join(t.TempDir(), "stalled.sock")
+	listener, err := net.Listen("unix", socketPath)
+	if err != nil {
+		t.Fatalf("listen unix socket: %v", err)
+	}
+	t.Cleanup(func() { _ = listener.Close() })
+
+	acceptedDone := make(chan struct{})
+	var conns []net.Conn
+	stopAccept := make(chan struct{})
+	go func() {
+		defer close(acceptedDone)
+		for {
+			conn, err := listener.Accept()
+			if err != nil {
+				return
+			}
+			conns = append(conns, conn)
+			select {
+			case <-stopAccept:
+				return
+			default:
+			}
+		}
+	}()
+	t.Cleanup(func() {
+		close(stopAccept)
+		_ = listener.Close()
+		<-acceptedDone
+		for _, conn := range conns {
+			_ = conn.Close()
+		}
+	})
+
+	// Allow runtime goroutines to settle before measuring baseline.
+	runtime.Gosched()
+	baseline := runtime.NumGoroutine()
+
+	address := "unix:path=" + socketPath
+	const attempts = 5
+	for i := range attempts {
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Millisecond)
+		start := time.Now()
+		conn, err := DialP2P(ctx, address)
+		elapsed := time.Since(start)
+		cancel()
+		if conn != nil {
+			_ = conn.Close()
+			t.Fatalf("attempt %d: DialP2P returned conn on stalled socket", i)
+		}
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("attempt %d: DialP2P err = %v, want context.DeadlineExceeded", i, err)
+		}
+		if elapsed > time.Second {
+			t.Fatalf("attempt %d: DialP2P took %v, want prompt cancellation", i, elapsed)
+		}
+	}
+
+	// Give closed conn teardown a brief moment to settle.
+	deadline := time.Now().Add(500 * time.Millisecond)
+	for time.Now().Before(deadline) {
+		if runtime.NumGoroutine() <= baseline {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatalf("goroutine count after %d stalled DialP2P attempts = %d, want <= %d", attempts, runtime.NumGoroutine(), baseline)
 }

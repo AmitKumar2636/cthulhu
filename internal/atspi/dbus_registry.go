@@ -41,7 +41,7 @@ type registryRegistration struct {
 // D-Bus match rules for one accessibility-bus connection.
 type RegistryClient struct {
 	mu      sync.Mutex
-	opMu    sync.Mutex
+	opLock  chan struct{}
 	caller  DBusCaller
 	appBus  string
 	busName string
@@ -49,6 +49,7 @@ type RegistryClient struct {
 	timeout time.Duration
 
 	closed     bool
+	tornDown   bool
 	registered map[string]registryRegistration
 	matchCount map[string]int
 }
@@ -58,6 +59,7 @@ type RegistryClient struct {
 // and may be empty.
 func NewRegistryClient(caller DBusCaller, appBus string) *RegistryClient {
 	return &RegistryClient{
+		opLock:     make(chan struct{}, 1),
 		caller:     caller,
 		appBus:     appBus,
 		busName:    ATSPIRegistryBusName,
@@ -66,6 +68,25 @@ func NewRegistryClient(caller DBusCaller, appBus string) *RegistryClient {
 		registered: make(map[string]registryRegistration),
 		matchCount: make(map[string]int),
 	}
+}
+
+func (client *RegistryClient) acquireOp(ctx context.Context) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	select {
+	case client.opLock <- struct{}{}:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func (client *RegistryClient) releaseOp() {
+	<-client.opLock
 }
 
 func (client *RegistryClient) call(ctx context.Context, method string, args ...any) ([]any, error) {
@@ -175,8 +196,17 @@ func (client *RegistryClient) RegisterEvent(ctx context.Context, event string, p
 		propertiesCopy = []string{}
 	}
 
-	client.opMu.Lock()
-	defer client.opMu.Unlock()
+	client.mu.Lock()
+	closed := client.closed
+	client.mu.Unlock()
+	if closed {
+		return ErrRegistryClosed
+	}
+
+	if err := client.acquireOp(ctx); err != nil {
+		return err
+	}
+	defer client.releaseOp()
 
 	client.mu.Lock()
 	if client.closed {
@@ -242,8 +272,17 @@ func (client *RegistryClient) DeregisterEvent(ctx context.Context, event string)
 		return err
 	}
 
-	client.opMu.Lock()
-	defer client.opMu.Unlock()
+	client.mu.Lock()
+	closed := client.closed
+	client.mu.Unlock()
+	if closed {
+		return ErrRegistryClosed
+	}
+
+	if err := client.acquireOp(ctx); err != nil {
+		return err
+	}
+	defer client.releaseOp()
 
 	client.mu.Lock()
 	if client.closed {
@@ -464,15 +503,24 @@ func (client *RegistryClient) Stop(ctx context.Context) error {
 	if client == nil {
 		return nil
 	}
-	client.opMu.Lock()
-	defer client.opMu.Unlock()
-
 	client.mu.Lock()
-	if client.closed {
+	client.closed = true
+	if client.tornDown {
 		client.mu.Unlock()
 		return nil
 	}
-	client.closed = true
+	client.mu.Unlock()
+
+	if err := client.acquireOp(ctx); err != nil {
+		return err
+	}
+	defer client.releaseOp()
+
+	client.mu.Lock()
+	if client.tornDown {
+		client.mu.Unlock()
+		return nil
+	}
 	events := make([]string, 0, len(client.registered))
 	for event := range client.registered {
 		events = append(events, event)
@@ -501,6 +549,7 @@ func (client *RegistryClient) Stop(ctx context.Context) error {
 	client.mu.Lock()
 	client.registered = make(map[string]registryRegistration)
 	client.matchCount = make(map[string]int)
+	client.tornDown = true
 	client.mu.Unlock()
 	return errors.Join(errs...)
 }

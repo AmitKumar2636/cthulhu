@@ -220,6 +220,7 @@ func TestGoAdapterM4Integration(t *testing.T) {
 	}
 
 	// Capture document tree; GoSnapshotFetcher must fetch and cache ApplicationName once per generation.
+	adapter.retainFocusObject(docID)
 	docTree, err := adapter.CaptureDocument(ctx, docID)
 	if err != nil {
 		t.Fatalf("CaptureDocument: %v", err)

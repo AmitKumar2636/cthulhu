@@ -633,3 +633,89 @@ func TestRegistryPrivateBusIntegration(t *testing.T) {
 		t.Fatal("integration client not clean after stop")
 	}
 }
+
+func TestRegistryStopRespectsContextWhileRegisterBlocked(t *testing.T) {
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	var enteredOnce sync.Once
+
+	caller := &registryFakeCaller{
+		handle: func(ctx context.Context, call DBusCall) ([]any, error) {
+			if call.Method == ATSPIRegistryRegisterEvent {
+				enteredOnce.Do(func() { close(entered) })
+				<-release
+			}
+			return nil, nil
+		},
+	}
+	client := NewRegistryClient(caller, ":1.88")
+
+	regErr := make(chan error, 1)
+	go func() {
+		regErr <- client.RegisterEvent(context.Background(), FocusedStateEvent, nil)
+	}()
+
+	select {
+	case <-entered:
+	case <-time.After(2 * time.Second):
+		close(release)
+		t.Fatal("RegisterEvent did not enter fake caller")
+	}
+
+	shortCtx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel()
+	start := time.Now()
+	err := client.Stop(shortCtx)
+	elapsed := time.Since(start)
+	if !errors.Is(err, context.DeadlineExceeded) {
+		close(release)
+		t.Fatalf("Stop(shortCtx) error = %v, want context.DeadlineExceeded", err)
+	}
+	if elapsed > time.Second {
+		close(release)
+		t.Fatalf("Stop(shortCtx) took %v, expected prompt return on deadline", elapsed)
+	}
+
+	// Client must already be marked closed so no new registration starts while
+	// the earlier call is still in flight.
+	if err := client.RegisterEvent(context.Background(), WindowActivatedEvent, nil); !errors.Is(err, ErrRegistryClosed) {
+		close(release)
+		t.Fatalf("RegisterEvent while Stop waited error = %v, want ErrRegistryClosed", err)
+	}
+
+	close(release)
+	select {
+	case err := <-regErr:
+		if err != nil {
+			t.Fatalf("blocked RegisterEvent returned unexpected error: %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("blocked RegisterEvent did not return after release")
+	}
+
+	// A follow-up Stop with a live context must finish tearing down the event
+	// and match rule registered by the in-flight call.
+	if err := client.Stop(context.Background()); err != nil {
+		t.Fatalf("follow-up Stop error = %v", err)
+	}
+	if len(client.RegistrationEvents()) != 0 || len(client.MatchRules()) != 0 {
+		t.Fatalf("client not clean after follow-up Stop: events=%v rules=%v", client.RegistrationEvents(), client.MatchRules())
+	}
+	calls := caller.snapshot()
+	var deregisters, removes int
+	for _, call := range calls {
+		switch call.Method {
+		case ATSPIRegistryDeregisterEvent:
+			deregisters++
+		case DBusRemoveMatch:
+			removes++
+		}
+	}
+	if deregisters != 1 || removes != 1 {
+		t.Fatalf("follow-up Stop calls = deregisters %d removes %d, want 1/1", deregisters, removes)
+	}
+	before := len(calls)
+	if err := client.Stop(context.Background()); err != nil || len(caller.snapshot()) != before {
+		t.Fatalf("third Stop = %v with %d new calls", err, len(caller.snapshot())-before)
+	}
+}

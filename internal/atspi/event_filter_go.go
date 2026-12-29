@@ -76,13 +76,19 @@ func (f *GoEventFilter) Foreground() GoForegroundState {
 }
 
 // SetForeground replaces the foreground state and bumps the epoch whenever
-// the X11 foreground client identity (Known or Window) changes.
+// the X11 foreground client identity (Known or Window) changes. Strictly stale
+// explicit updates (non-zero Epoch less than the current Epoch) are ignored.
 func (f *GoEventFilter) SetForeground(next GoForegroundState) uint64 {
 	if f == nil {
 		return 0
 	}
 	f.mu.Lock()
 	prev := f.state
+	if next.Foreground.Epoch != 0 && next.Foreground.Epoch < prev.Foreground.Epoch {
+		epoch := prev.Foreground.Epoch
+		f.mu.Unlock()
+		return epoch
+	}
 	epoch := prev.Foreground.Epoch
 	if next.Foreground.Epoch > epoch {
 		epoch = next.Foreground.Epoch

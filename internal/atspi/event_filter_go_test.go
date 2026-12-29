@@ -784,6 +784,7 @@ func TestGoEventFilterSelectedTabCallbackOutsideLocksAndEpoch(t *testing.T) {
 		t.Fatalf("Epoch = %d, want 2", got)
 	}
 	next := fg
+	next.Foreground.Epoch = 0
 	next.Foreground.Client.Window = 2002
 	next.Window = NewObjectID(":1.20", "/win/next")
 	if got := filter.SetForeground(next); got != 3 {
@@ -794,6 +795,38 @@ func TestGoEventFilterSelectedTabCallbackOutsideLocksAndEpoch(t *testing.T) {
 	same.Foreground.Client.X = 50
 	if got := filter.SetForeground(same); got != 3 {
 		t.Fatalf("SetForeground(same client) epoch = %d, want 3", got)
+	}
+}
+
+func TestGoEventFilterSetForegroundRejectsStaleExplicitEpoch(t *testing.T) {
+	initial := goTestForeground()
+	initial.Foreground.Epoch = 10
+	filter := NewGoEventFilter(GoEventFilterConfig{Foreground: initial})
+
+	stale := GoForegroundState{
+		Foreground: ForegroundState{
+			Client: xorg.Foreground{
+				Known:  true,
+				Window: 9999,
+				PID:    8888,
+			},
+			Epoch: 9,
+		},
+		Window: NewObjectID(":1.99", "/win/stale"),
+	}
+
+	if got := filter.SetForeground(stale); got != 10 {
+		t.Fatalf("SetForeground(stale) epoch = %d, want 10", got)
+	}
+	state := filter.Foreground()
+	if state.Foreground.Epoch != 10 {
+		t.Fatalf("filter epoch = %d, want 10", state.Foreground.Epoch)
+	}
+	if state.Foreground.Client.Window != initial.Foreground.Client.Window {
+		t.Fatalf("filter client window = %d, want %d", state.Foreground.Client.Window, initial.Foreground.Client.Window)
+	}
+	if state.Window != initial.Window {
+		t.Fatalf("filter window = %v, want %v", state.Window, initial.Window)
 	}
 }
 
