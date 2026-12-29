@@ -7,16 +7,29 @@ package atspi
 import (
 	"context"
 	"errors"
+	"os"
+	"strings"
 
 	"github.com/godbus/dbus/v5"
 )
 
 func dialAccessibilityBus(ctx context.Context) (*dbus.Conn, error) {
+	return dialAccessibilityBusWithEnv(ctx, os.LookupEnv)
+}
+
+func dialAccessibilityBusWithEnv(ctx context.Context, lookupEnv func(string) (string, bool)) (*dbus.Conn, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
 	if err := ctx.Err(); err != nil {
 		return nil, err
+	}
+	if lookupEnv != nil {
+		if raw, ok := lookupEnv("AT_SPI_BUS_ADDRESS"); ok {
+			if address := strings.TrimSpace(raw); address != "" {
+				return connectDBusWithSetupContext(ctx, address)
+			}
+		}
 	}
 	sessionBus, err := dbus.ConnectSessionBus(dbus.WithContext(ctx))
 	if err != nil {

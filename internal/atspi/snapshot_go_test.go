@@ -1259,3 +1259,51 @@ func TestGoSnapshotSetPositionFallbackAndExplicitGuard(t *testing.T) {
 		})
 	}
 }
+
+func TestGoSnapshotSingleCallBatchPropagatesErrors(t *testing.T) {
+	const bus = ":1.91"
+	singleCall := []DBusCall{{
+		BusName: bus,
+		Path:    dbus.ObjectPath("/org/a11y/atspi/accessible/1"),
+		Method:  ATSPIAccessibleGetAttributes,
+	}}
+
+	t.Run("ErrProviderHung", func(t *testing.T) {
+		fetcher, reg := newSnapshotTestFetcher(t, &snapshotFakeCaller{})
+		info, err := reg.EnsureProvider(bus)
+		if err != nil {
+			t.Fatalf("EnsureProvider failed: %v", err)
+		}
+		if !reg.markProviderHungIfGeneration(bus, info.Generation, reg.nowTime()) {
+			t.Fatalf("expected provider %s to be marked hung", bus)
+		}
+		var result GoNodeCaptureResult
+		_, err = fetcher.batch(context.Background(), bus, singleCall, &result, 0)
+		if !errors.Is(err, ErrProviderHung) {
+			t.Fatalf("1-call batch err = %v, want ErrProviderHung", err)
+		}
+	})
+
+	t.Run("closed registry", func(t *testing.T) {
+		fetcher, reg := newSnapshotTestFetcher(t, &snapshotFakeCaller{})
+		if err := reg.Close(); err != nil {
+			t.Fatalf("Close failed: %v", err)
+		}
+		var result GoNodeCaptureResult
+		_, err := fetcher.batch(context.Background(), bus, singleCall, &result, 0)
+		if err == nil || !strings.Contains(err.Error(), "registry is closed") {
+			t.Fatalf("1-call batch err = %v, want closed registry error", err)
+		}
+	})
+
+	t.Run("context canceled", func(t *testing.T) {
+		fetcher, _ := newSnapshotTestFetcher(t, &snapshotFakeCaller{})
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		var result GoNodeCaptureResult
+		_, err := fetcher.batch(ctx, bus, singleCall, &result, 0)
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("1-call batch err = %v, want context.Canceled", err)
+		}
+	})
+}

@@ -40,6 +40,8 @@ type GoEventFilterDecision struct {
 	OriginBusName string
 	Window        ObjectID
 	SelectedTab   bool
+	Mismatch      bool
+	Check         ForegroundCheck
 }
 
 // GoEventFilter performs pure-Go, cache-only background event filtering and
@@ -105,6 +107,22 @@ func (f *GoEventFilter) SetForeground(next GoForegroundState) uint64 {
 	f.state = next
 	f.mu.Unlock()
 	return epoch
+}
+
+// SetForegroundWindow attaches a correlated accessible window to the current
+// foreground state only when epoch matches the current foreground epoch. It
+// never bumps the epoch and returns false if the epoch is stale.
+func (f *GoEventFilter) SetForegroundWindow(epoch uint64, window ObjectID) bool {
+	if f == nil {
+		return false
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.state.Foreground.Epoch != epoch {
+		return false
+	}
+	f.state.Window = window
+	return true
 }
 
 // Epoch returns the current foreground epoch.
@@ -216,11 +234,28 @@ func (f *GoEventFilter) ClassifyEvent(event Event) GoEventFilterDecision {
 	}
 	reject := func(reason string) GoEventFilterDecision {
 		f.filtered.Add(1)
+		pid := windowSnap.ApplicationPID
+		if pid == 0 && windowID.BusName == originBus {
+			pid = src.ApplicationPID
+		}
+		check := ForegroundCheck{
+			Reason:        reason,
+			AccessiblePID: pid,
+		}
+		if hasWindowSnap && windowSnap.StatesKnown {
+			check.Active = windowSnap.Active
+			check.Showing = windowSnap.Showing
+		}
+		if hasWindowSnap && windowSnap.SoundGeometry.ObjectKnown {
+			check.Bounds = windowSnap.SoundGeometry.Object
+		}
 		return GoEventFilterDecision{
 			Allow:         false,
 			Reason:        reason,
 			OriginBusName: originBus,
 			Window:        windowID,
+			Mismatch:      true,
+			Check:         check,
 		}
 	}
 

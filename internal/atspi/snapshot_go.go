@@ -206,13 +206,6 @@ func (fetcher *GoSnapshotFetcher) batch(ctx context.Context, busName string, cal
 	if len(calls) == 0 {
 		return nil, nil
 	}
-	if len(calls) == 1 {
-		vals, gen, err := fetcher.Registry.CallProvider(ctx, busName, calls[0], fetcher.timeout())
-		if genErr := fetcher.applyGeneration(gen, result, expectedGen); genErr != nil {
-			return []DBusBatchResult{{Values: vals, Err: err}}, genErr
-		}
-		return []DBusBatchResult{{Values: vals, Err: err}}, nil
-	}
 	results, gen, err := fetcher.Registry.BatchProvider(ctx, busName, calls, fetcher.inFlight(), fetcher.timeout())
 	if genErr := fetcher.applyGeneration(gen, result, expectedGen); genErr != nil {
 		return results, genErr

@@ -425,6 +425,7 @@ func TestGoAdapterOpsSecureInputGate(t *testing.T) {
 	resetBefore := adapter.resetEpoch.Load()
 
 	adapter.SetSecureInputActive(true)
+	callsBefore := caller.callCount()
 
 	if adapter.Dispatcher().SecureEpoch() <= epochBefore {
 		t.Fatal("expected dispatcher SecureEpoch to advance on lock")
@@ -479,8 +480,8 @@ func TestGoAdapterOpsSecureInputGate(t *testing.T) {
 	if _, err := adapter.ReviewAtPoint(ctx, 10, 10, 100); !errors.Is(err, ErrSecureInputActive) {
 		t.Fatalf("ReviewAtPoint while locked = %v, want ErrSecureInputActive", err)
 	}
-	if caller.callCount() != 0 {
-		t.Fatalf("expected 0 D-Bus calls while locked, got %d", caller.callCount())
+	if caller.callCount() != callsBefore {
+		t.Fatalf("expected 0 D-Bus calls while locked, got %d", caller.callCount()-callsBefore)
 	}
 
 	// Unlock bumps epoch again and clears the secure flag.

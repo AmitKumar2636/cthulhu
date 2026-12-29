@@ -913,3 +913,107 @@ func TestGoEventFilterDropsNonSemanticPropertyChanges(t *testing.T) {
 		}
 	}
 }
+
+func TestGoEventFilterSetForegroundWindowEpochGuard(t *testing.T) {
+	var nilFilter *GoEventFilter
+	if nilFilter.SetForegroundWindow(0, NewObjectID(":1.10", "/win")) {
+		t.Fatal("nil filter SetForegroundWindow returned true")
+	}
+
+	initial := goTestForeground()
+	initial.Foreground.Epoch = 5
+	initial.Window = ObjectID{}
+	filter := NewGoEventFilter(GoEventFilterConfig{Foreground: initial})
+
+	win := NewObjectID(":1.10", "/win/main")
+	if !filter.SetForegroundWindow(5, win) {
+		t.Fatal("SetForegroundWindow(matching epoch) returned false")
+	}
+	got := filter.Foreground()
+	if got.Foreground.Epoch != 5 {
+		t.Fatalf("epoch drifted to %d, want 5", got.Foreground.Epoch)
+	}
+	if got.Window != win {
+		t.Fatalf("window = %v, want %v", got.Window, win)
+	}
+
+	staleWin := NewObjectID(":1.99", "/win/stale")
+	if filter.SetForegroundWindow(4, staleWin) {
+		t.Fatal("SetForegroundWindow(stale epoch) returned true")
+	}
+	if filter.SetForegroundWindow(6, staleWin) {
+		t.Fatal("SetForegroundWindow(future epoch) returned true")
+	}
+	got = filter.Foreground()
+	if got.Foreground.Epoch != 5 || got.Window != win {
+		t.Fatalf("stale update mutated state: %+v", got)
+	}
+}
+
+func TestGoEventFilterDecisionMismatchAndCheckDiagnostics(t *testing.T) {
+	bounds := Rectangle{X: 10, Y: 20, Width: 300, Height: 200}
+	bgWin := NewObjectID(":1.88", "/win/bg")
+	cache := map[ObjectID]Snapshot{
+		bgWin: {
+			BusName:            ":1.88",
+			Path:               "/win/bg",
+			Role:               "frame",
+			ApplicationName:    "other",
+			ApplicationProcess: "other",
+			ApplicationPID:     7777,
+			StatesKnown:        true,
+			Active:             false,
+			Showing:            true,
+			SoundGeometry: SoundGeometry{
+				Object:      bounds,
+				ObjectKnown: true,
+			},
+		},
+	}
+	filter := NewGoEventFilter(GoEventFilterConfig{
+		Foreground: goTestForeground(),
+		LookupSnapshot: func(id ObjectID) (Snapshot, bool) {
+			s, ok := cache[id]
+			return s, ok
+		},
+	})
+
+	// Cross-bus rejection sets Mismatch and Check diagnostics.
+	bgEv := NewEvent(FocusedStateEvent, Snapshot{
+		BusName:         ":1.88",
+		Path:            "/win/bg/btn",
+		Role:            "push button",
+		ApplicationName: "other",
+	})
+	bgEv.Detail1 = 1
+	bgEv.Window = bgWin
+	d := filter.ClassifyEvent(bgEv)
+	if d.Allow || !d.Mismatch {
+		t.Fatalf("background decision = %+v, want Allow=false Mismatch=true", d)
+	}
+	if d.Check.Reason != d.Reason {
+		t.Fatalf("Check.Reason = %q, want %q", d.Check.Reason, d.Reason)
+	}
+	if d.Check.AccessiblePID != 7777 {
+		t.Fatalf("Check.AccessiblePID = %d, want 7777", d.Check.AccessiblePID)
+	}
+	if d.Check.Active || !d.Check.Showing {
+		t.Fatalf("Check states = (active=%v, showing=%v), want (false, true)", d.Check.Active, d.Check.Showing)
+	}
+	if d.Check.Bounds != bounds {
+		t.Fatalf("Check.Bounds = %+v, want %+v", d.Check.Bounds, bounds)
+	}
+
+	// Non-semantic property-change drop is NOT a foreground mismatch.
+	propEv := NewEvent("object:property-change:widget", Snapshot{
+		BusName: ":1.10",
+		Path:    "/win/main/btn",
+	})
+	pd := filter.ClassifyEvent(propEv)
+	if pd.Allow || pd.Mismatch {
+		t.Fatalf("property-change decision = %+v, want Allow=false Mismatch=false", pd)
+	}
+	if pd.Check != (ForegroundCheck{}) {
+		t.Fatalf("property-change Check = %+v, want empty", pd.Check)
+	}
+}

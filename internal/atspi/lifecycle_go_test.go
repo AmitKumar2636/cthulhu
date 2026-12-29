@@ -2702,3 +2702,497 @@ func TestGoAdapterEnrichFocusBrailleLineAndPasswordRedaction(t *testing.T) {
 		t.Fatalf("password FocusEvent leaked braille data or called Text iface: calls=%d source=%+v", pwTextCalls.Load(), pwEv.Source)
 	}
 }
+
+func TestGoAdapterCaretEventCacheMissPasswordAndFetchErrorFailClosed(t *testing.T) {
+	const bus = ":1.801"
+	pwID := ObjectID{BusName: bus, Path: "/org/a11y/atspi/accessible/pw"}
+	errID := ObjectID{BusName: bus, Path: "/org/a11y/atspi/accessible/err"}
+	var textCalls atomic.Int32
+
+	caller := makeFakeATSPICaller(func(_ context.Context, call DBusCall) ([]any, error) {
+		switch call.Method {
+		case ATSPIRegistryRegisterEvent, ATSPIRegistryDeregisterEvent, DBusAddMatchMethod, DBusRemoveMatch:
+			return nil, nil
+		case ATSPITextIface + ".GetCaretOffset", ATSPITextIface + ".GetStringAtOffset", ATSPITextIface + ".GetText":
+			textCalls.Add(1)
+			return []any{"secret-password", int32(0), int32(15)}, nil
+		}
+		if string(call.Path) == errID.Path {
+			return nil, dbus.Error{Name: "org.freedesktop.DBus.Error.Failed", Body: []any{"node disappeared"}}
+		}
+		if string(call.Path) == pwID.Path {
+			switch call.Method {
+			case ATSPIAccessibleGetRoleName:
+				return []any{"password text"}, nil
+			case ATSPIAccessibleGetRole:
+				return []any{uint32(39)}, nil
+			case ATSPIAccessibleGetState:
+				return encodeTestStateSet(ATSPIStateFocused, ATSPIStateEditable), nil
+			case ATSPIAccessibleGetAttributes:
+				return []any{map[string]string{}}, nil
+			case ATSPIAccessibleGetInterfaces:
+				return []any{[]string{ATSPIAccessibleIface, ATSPITextIface}}, nil
+			case dbusPropertiesGetMethod:
+				return []any{dbus.MakeVariant("")}, nil
+			}
+		}
+		return nil, dbus.Error{Name: "org.freedesktop.DBus.Error.UnknownMethod"}
+	})
+
+	adapter := NewGoAdapter(GoAdapterConfig{
+		Transport:  GoBackendTransport{Shared: caller},
+		EventTypes: []string{},
+	})
+	if err := adapter.Start(context.Background()); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	defer func() { _ = adapter.Stop(context.Background()) }()
+
+	// Cache-miss CaretEvent on a password field must fetch metadata first and
+	// never call Text.GetCaretOffset / GetStringAtOffset.
+	pwEv := NewEvent(CaretEvent, Snapshot{BusName: bus, Path: pwID.Path})
+	pwEv.Detail1 = 3
+	adapter.enrichEvent(ATSPIEvent{
+		Type:    CaretEvent,
+		Source:  ATSPIObjectReference{BusName: bus, Path: dbus.ObjectPath(pwID.Path)},
+		Detail1: 3,
+	}, &pwEv)
+	if textCalls.Load() != 0 || pwEv.Source.TextCaretKnown || pwEv.Source.BrailleLine != "" {
+		t.Fatalf("cache-miss password CaretEvent leaked text: calls=%d source=%+v", textCalls.Load(), pwEv.Source)
+	}
+
+	// Cache-miss CaretEvent where FetchNode fails must fail closed (0 Text calls).
+	errEv := NewEvent(CaretEvent, Snapshot{BusName: bus, Path: errID.Path})
+	errEv.Detail1 = 3
+	adapter.enrichEvent(ATSPIEvent{
+		Type:    CaretEvent,
+		Source:  ATSPIObjectReference{BusName: bus, Path: dbus.ObjectPath(errID.Path)},
+		Detail1: 3,
+	}, &errEv)
+	if textCalls.Load() != 0 || errEv.Source.TextCaretKnown || errEv.Source.BrailleLine != "" {
+		t.Fatalf("FetchNode-error CaretEvent leaked text: calls=%d source=%+v", textCalls.Load(), errEv.Source)
+	}
+
+	// Direct enrichGoBrailleLineSnapshot with empty role must also fail closed.
+	emptySnap := Snapshot{BusName: bus, Path: pwID.Path}
+	adapter.enrichGoBrailleLineSnapshot(context.Background(), adapter.currentRun(), pwID, &emptySnap, 3)
+	if textCalls.Load() != 0 || emptySnap.TextCaretKnown {
+		t.Fatalf("empty-role enrichGoBrailleLineSnapshot called Text iface: calls=%d snap=%+v", textCalls.Load(), emptySnap)
+	}
+}
+
+func TestGoAdapterStartStopMatchRules(t *testing.T) {
+	var mu sync.Mutex
+	var added, removed []string
+	caller := makeFakeATSPICaller(func(_ context.Context, call DBusCall) ([]any, error) {
+		switch call.Method {
+		case DBusAddMatchMethod:
+			if len(call.Args) == 1 {
+				if rule, ok := call.Args[0].(string); ok {
+					mu.Lock()
+					added = append(added, rule)
+					mu.Unlock()
+				}
+			}
+			return nil, nil
+		case DBusRemoveMatch:
+			if len(call.Args) == 1 {
+				if rule, ok := call.Args[0].(string); ok {
+					mu.Lock()
+					removed = append(removed, rule)
+					mu.Unlock()
+				}
+			}
+			return nil, nil
+		default:
+			return nil, nil
+		}
+	})
+
+	adapter := NewGoAdapter(GoAdapterConfig{
+		Transport:  GoBackendTransport{Shared: caller},
+		EventTypes: []string{},
+	})
+	if err := adapter.Start(context.Background()); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	if err := adapter.Stop(context.Background()); err != nil {
+		t.Fatalf("Stop: %v", err)
+	}
+
+	contains := func(list []string, want string) bool {
+		for _, item := range list {
+			if item == want {
+				return true
+			}
+		}
+		return false
+	}
+	for _, want := range []string{atspiCacheMatchRule, dbusNameOwnerChangedRule} {
+		if !contains(added, want) {
+			t.Fatalf("AddMatch missing %q; got %v", want, added)
+		}
+		if !contains(removed, want) {
+			t.Fatalf("RemoveMatch missing %q; got %v", want, removed)
+		}
+	}
+}
+
+func TestGoAdapterPrepareBusCacheShortCallerTimeoutDoesNotExpire(t *testing.T) {
+	const bus = ":1.802"
+	getItemsStarted := make(chan struct{})
+	releaseGetItems := make(chan struct{})
+
+	caller := makeFakeATSPICaller(func(ctx context.Context, call DBusCall) ([]any, error) {
+		switch call.Method {
+		case ATSPIRegistryRegisterEvent, ATSPIRegistryDeregisterEvent, DBusAddMatchMethod, DBusRemoveMatch:
+			return nil, nil
+		case CacheGetItemsMethod:
+			close(getItemsStarted)
+			select {
+			case <-releaseGetItems:
+				return []any{[]any{}}, nil
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
+		default:
+			return nil, dbus.Error{Name: "org.freedesktop.DBus.Error.UnknownMethod"}
+		}
+	})
+
+	adapter := NewGoAdapter(GoAdapterConfig{
+		Transport:      GoBackendTransport{Shared: caller},
+		EventTypes:     []string{},
+		CaptureTimeout: 2 * time.Second,
+	})
+	if err := adapter.Start(context.Background()); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	defer func() { _ = adapter.Stop(context.Background()) }()
+
+	run := adapter.currentRun()
+	shortCtx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel()
+
+	adapter.prepareBusCache(shortCtx, run, bus)
+	select {
+	case <-getItemsStarted:
+	case <-time.After(time.Second):
+		t.Fatal("Cache.GetItems did not start")
+	}
+
+	cache := run.registry.Cache(bus)
+	if state := cache.State(); state == CacheStateExpired {
+		t.Fatalf("short caller timeout expired provider cache: state=%v", state)
+	}
+
+	close(releaseGetItems)
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if cache.State() == CacheStateReady {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatalf("cache did not reach CacheStateReady after GetItems completed: state=%v", cache.State())
+}
+
+func TestGoAdapterResolveGoDocumentRootNestedIframe(t *testing.T) {
+	const bus = ":1.803"
+	appID := ObjectID{BusName: bus, Path: "/org/a11y/atspi/accessible/app"}
+	winID := ObjectID{BusName: bus, Path: "/org/a11y/atspi/accessible/win"}
+	topDocID := ObjectID{BusName: bus, Path: "/org/a11y/atspi/accessible/topdoc"}
+	iframeDocID := ObjectID{BusName: bus, Path: "/org/a11y/atspi/accessible/iframe"}
+
+	caller := makeFakeATSPICaller(func(_ context.Context, call DBusCall) ([]any, error) {
+		switch call.Method {
+		case ATSPIRegistryRegisterEvent, ATSPIRegistryDeregisterEvent, DBusAddMatchMethod, DBusRemoveMatch:
+			return nil, nil
+		}
+		return nil, dbus.Error{Name: "org.freedesktop.DBus.Error.UnknownMethod"}
+	})
+
+	adapter := NewGoAdapter(GoAdapterConfig{
+		Transport:  GoBackendTransport{Shared: caller},
+		EventTypes: []string{},
+	})
+	if err := adapter.Start(context.Background()); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	defer func() { _ = adapter.Stop(context.Background()) }()
+
+	tree, err := NewAccessibleTree(appID, []TreeNode{
+		{Snapshot: Snapshot{BusName: bus, Path: appID.Path, Role: "application"}, Children: []ObjectID{winID}},
+		{Snapshot: Snapshot{BusName: bus, Path: winID.Path, Role: "frame"}, Children: []ObjectID{topDocID}},
+		{Snapshot: Snapshot{BusName: bus, Path: topDocID.Path, Role: "document web"}, Children: []ObjectID{iframeDocID}},
+		{Snapshot: Snapshot{BusName: bus, Path: iframeDocID.Path, Role: "document web"}},
+	})
+	if err != nil {
+		t.Fatalf("NewAccessibleTree: %v", err)
+	}
+	adapter.stateMu.Lock()
+	adapter.tree = tree
+	adapter.stateMu.Unlock()
+
+	root, err := adapter.resolveGoDocumentRoot(context.Background(), adapter.currentRun(), iframeDocID)
+	if err != nil {
+		t.Fatalf("resolveGoDocumentRoot(iframe): %v", err)
+	}
+	if root != topDocID {
+		t.Fatalf("resolveGoDocumentRoot(iframe) = %v, want outermost top-level doc %v", root, topDocID)
+	}
+}
+
+func TestGoAdapterCaptureReviewWindowScopesToOwningWindow(t *testing.T) {
+	const bus = ":1.804"
+	desktopID := ObjectID{BusName: ATSPIRegistryBusName, Path: ATSPIRootPath}
+	appID := ObjectID{BusName: bus, Path: "/org/a11y/atspi/accessible/app"}
+	winID := ObjectID{BusName: bus, Path: "/org/a11y/atspi/accessible/win"}
+	focusID := ObjectID{BusName: bus, Path: "/org/a11y/atspi/accessible/btn"}
+
+	roleOf := map[string]string{
+		desktopID.Path: "desktop frame",
+		appID.Path:     "application",
+		winID.Path:     "frame",
+		focusID.Path:   "push button",
+	}
+	parentOf := map[string]ObjectID{
+		appID.Path:   desktopID,
+		winID.Path:   appID,
+		focusID.Path: winID,
+	}
+	childrenOf := map[string][]ObjectID{
+		desktopID.Path: {appID},
+		appID.Path:     {winID},
+		winID.Path:     {focusID},
+	}
+
+	caller := makeFakeATSPICaller(func(_ context.Context, call DBusCall) ([]any, error) {
+		switch call.Method {
+		case ATSPIRegistryRegisterEvent, ATSPIRegistryDeregisterEvent, DBusAddMatchMethod, DBusRemoveMatch:
+			return nil, nil
+		case ATSPIAccessibleGetRoleName:
+			return []any{roleOf[string(call.Path)]}, nil
+		case ATSPIAccessibleGetState:
+			return encodeTestStateSet(ATSPIStateVisible, ATSPIStateShowing), nil
+		case ATSPIAccessibleGetChildren:
+			kids := childrenOf[string(call.Path)]
+			refs := make([]ATSPIObjectReference, 0, len(kids))
+			for _, kid := range kids {
+				refs = append(refs, ATSPIObjectReference{BusName: kid.BusName, Path: dbus.ObjectPath(kid.Path)})
+			}
+			return []any{refs}, nil
+		case dbusPropertiesGetMethod:
+			iface, _ := call.Args[0].(string)
+			prop, _ := call.Args[1].(string)
+			switch iface + "." + prop {
+			case ATSPIAccessibleIface + ".Parent":
+				p, ok := parentOf[string(call.Path)]
+				if !ok {
+					p = ObjectID{BusName: "", Path: "/org/a11y/atspi/null"}
+				}
+				return []any{dbus.MakeVariant([]any{p.BusName, dbus.ObjectPath(p.Path)})}, nil
+			case ATSPIAccessibleIface + ".Name":
+				return []any{dbus.MakeVariant("Win")}, nil
+			}
+			return []any{dbus.MakeVariant("")}, nil
+		default:
+			return nil, dbus.Error{Name: "org.freedesktop.DBus.Error.UnknownMethod"}
+		}
+	})
+
+	adapter := NewGoAdapter(GoAdapterConfig{
+		Transport:  GoBackendTransport{Shared: caller},
+		EventTypes: []string{},
+	})
+	if err := adapter.Start(context.Background()); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	defer func() { _ = adapter.Stop(context.Background()) }()
+
+	tree, err := adapter.CaptureReviewWindow(context.Background(), focusID)
+	if err != nil {
+		t.Fatalf("CaptureReviewWindow: %v", err)
+	}
+	root, err := tree.Root()
+	if err != nil {
+		t.Fatalf("tree.Root: %v", err)
+	}
+	if root.ID() != winID {
+		t.Fatalf("CaptureReviewWindow tree root = %v, want owning window %v (not desktop root)", root.ID(), winID)
+	}
+}
+
+func TestGoAdapterStampsEventForegroundAndBindsWindow(t *testing.T) {
+	const bus = ":1.901"
+	winID := ObjectID{BusName: bus, Path: "/org/a11y/atspi/accessible/win"}
+	btnID := ObjectID{BusName: bus, Path: "/org/a11y/atspi/accessible/btn"}
+
+	signals := make(chan *dbus.Signal, 8)
+	caller := makeFakeATSPICaller(func(_ context.Context, call DBusCall) ([]any, error) {
+		switch call.Method {
+		case ATSPIRegistryRegisterEvent, ATSPIRegistryDeregisterEvent, DBusAddMatchMethod, DBusRemoveMatch:
+			return nil, nil
+		default:
+			return nil, dbus.Error{Name: "org.freedesktop.DBus.Error.UnknownMethod"}
+		}
+	})
+
+	adapter := NewGoAdapter(GoAdapterConfig{
+		Transport:  GoBackendTransport{Shared: caller, Signals: signals},
+		EventTypes: []string{},
+	})
+	if err := adapter.Start(context.Background()); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	defer func() { _ = adapter.Stop(context.Background()) }()
+
+	tree, err := NewAccessibleTree(winID, []TreeNode{
+		{
+			Snapshot: Snapshot{BusName: bus, Path: winID.Path, Role: "frame", Name: "Editor", ApplicationPID: 4242, StatesKnown: true, Active: true, Showing: true, Visible: true},
+			Children: []ObjectID{btnID},
+		},
+		{
+			Snapshot: Snapshot{BusName: bus, Path: btnID.Path, Role: "push button", Name: "OK", ApplicationPID: 4242, StatesKnown: true, Showing: true, Visible: true},
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewAccessibleTree: %v", err)
+	}
+	adapter.stateMu.Lock()
+	adapter.tree = tree
+	adapter.stateMu.Unlock()
+
+	adapter.SetForeground(xorg.Foreground{Known: true, Window: 0x1234, PID: 4242})
+	fg := adapter.Foreground()
+	if fg.Epoch < 1 {
+		t.Fatalf("expected foreground epoch >= 1, got %d", fg.Epoch)
+	}
+
+	// Normal focus event should be stamped with active Foreground state.
+	signals <- &dbus.Signal{
+		Sender: bus,
+		Path:   dbus.ObjectPath(btnID.Path),
+		Name:   ATSPIEventInterfaceBase + "Object.StateChanged",
+		Body:   []any{"focused", int32(1), int32(0), dbus.MakeVariant(""), map[string]dbus.Variant{}},
+	}
+	select {
+	case ev := <-adapter.Events():
+		if ev.Foreground.Epoch != fg.Epoch || ev.Foreground.Client.PID != 4242 || ev.Foreground.Client.Window != 0x1234 {
+			t.Fatalf("event.Foreground = %+v, want %+v", ev.Foreground, fg)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for focus event")
+	}
+
+	// WindowActivatedEvent matching active PID should bind foregroundWindow and filter state.
+	signals <- &dbus.Signal{
+		Sender: bus,
+		Path:   dbus.ObjectPath(winID.Path),
+		Name:   ATSPIEventInterfaceBase + "Window.Activate",
+		Body:   []any{"", int32(0), int32(0), dbus.MakeVariant(""), map[string]dbus.Variant{}},
+	}
+	select {
+	case ev := <-adapter.Events():
+		if ev.Foreground.Epoch != fg.Epoch {
+			t.Fatalf("window activate event.Foreground.Epoch = %d, want %d", ev.Foreground.Epoch, fg.Epoch)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for window activate event")
+	}
+
+	adapter.stateMu.Lock()
+	gotWin := adapter.foregroundWindow
+	adapter.stateMu.Unlock()
+	if gotWin != winID {
+		t.Fatalf("adapter.foregroundWindow = %v, want %v", gotWin, winID)
+	}
+	filterFG := adapter.Filter().Foreground()
+	if filterFG.Window != winID || filterFG.Foreground.Epoch != fg.Epoch {
+		t.Fatalf("filter.Foreground() = %+v, want window=%v epoch=%d", filterFG, winID, fg.Epoch)
+	}
+}
+
+func TestGoAdapterCacheInvalidationOnRemoveAndMutableEvents(t *testing.T) {
+	const bus = ":1.902"
+	id1 := ObjectID{BusName: bus, Path: "/org/a11y/atspi/accessible/item1"}
+	id2 := ObjectID{BusName: bus, Path: "/org/a11y/atspi/accessible/item2"}
+
+	signals := make(chan *dbus.Signal, 8)
+	caller := makeFakeATSPICaller(func(_ context.Context, call DBusCall) ([]any, error) {
+		switch call.Method {
+		case ATSPIRegistryRegisterEvent, ATSPIRegistryDeregisterEvent, DBusAddMatchMethod, DBusRemoveMatch:
+			return nil, nil
+		default:
+			return nil, dbus.Error{Name: "org.freedesktop.DBus.Error.UnknownMethod"}
+		}
+	})
+
+	adapter := NewGoAdapter(GoAdapterConfig{
+		Transport:  GoBackendTransport{Shared: caller, Signals: signals},
+		EventTypes: []string{},
+	})
+	if err := adapter.Start(context.Background()); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	defer func() { _ = adapter.Stop(context.Background()) }()
+
+	cache := adapter.currentRun().registry.Cache(bus)
+	seedItem := func(id ObjectID, name string) {
+		cache.mu.Lock()
+		cache.items[id] = CachedCacheItem{
+			Item: CacheItem{
+				Object:      DBusObjRef{BusName: bus, Path: dbus.ObjectPath(id.Path)},
+				Name:        name,
+				Description: "desc",
+				Role:        ATSPIRolePushButton,
+				States:      []uint32{1 << ATSPIStateShowing, 0},
+				Interfaces:  []string{ATSPIAccessibleIface},
+			},
+			Fields: CacheFieldObject | CacheFieldName | CacheFieldDescription | CacheFieldRole | CacheFieldStates | CacheFieldInterfaces,
+		}
+		cache.mu.Unlock()
+	}
+
+	seedItem(id1, "One")
+	seedItem(id2, "Two")
+
+	// 1. Cache.RemoveAccessible evicts id1.
+	signals <- &dbus.Signal{
+		Sender: bus,
+		Path:   dbus.ObjectPath(CachePath),
+		Name:   CacheInterface + ".RemoveAccessible",
+		Body:   []any{[]any{bus, dbus.ObjectPath(id1.Path)}},
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if _, ok := cache.CachedItem(id1); !ok {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if _, ok := cache.CachedItem(id1); ok {
+		t.Fatal("expected Cache.RemoveAccessible to evict id1 from ProviderCache")
+	}
+
+	// 2. Mutable live events clear CacheFieldsMutable on id2 while preserving immutable fields.
+	for _, ev := range []ATSPIEvent{
+		{Source: ATSPIObjectReference{BusName: bus, Path: dbus.ObjectPath(id2.Path)}, Type: "object:state-changed:checked"},
+		{Source: ATSPIObjectReference{BusName: bus, Path: dbus.ObjectPath(id2.Path)}, Type: AccessibleNameEvent},
+		{Source: ATSPIObjectReference{BusName: bus, Path: dbus.ObjectPath(id2.Path)}, Type: "object:property-change:accessible-description"},
+		{Source: ATSPIObjectReference{BusName: bus, Path: dbus.ObjectPath(id2.Path)}, Type: "object:children-changed:add"},
+	} {
+		seedItem(id2, "Two")
+		adapter.invalidateFromEvent(ev)
+		entry, ok := cache.CachedItem(id2)
+		if !ok {
+			t.Fatalf("event %q unexpectedly evicted id2", ev.Type)
+		}
+		if entry.Fields&CacheFieldsMutable != 0 {
+			t.Fatalf("event %q left mutable cache fields set: %#x", ev.Type, entry.Fields&CacheFieldsMutable)
+		}
+		if !entry.Has(CacheFieldInterfaces) {
+			t.Fatalf("event %q cleared immutable CacheFieldInterfaces", ev.Type)
+		}
+	}
+}

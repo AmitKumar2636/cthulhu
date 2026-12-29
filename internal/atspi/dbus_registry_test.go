@@ -719,3 +719,55 @@ func TestRegistryStopRespectsContextWhileRegisterBlocked(t *testing.T) {
 		t.Fatalf("third Stop = %v with %d new calls", err, len(caller.snapshot())-before)
 	}
 }
+
+func TestRegistryRegisterMatchRuleAndStop(t *testing.T) {
+	caller := &registryFakeCaller{}
+	client := NewRegistryClient(caller, ":1.77")
+	ctx := context.Background()
+
+	cacheRule := "type='signal',interface='" + CacheInterface + "'"
+	nocRule := "type='signal',sender='" + DBusDaemonBusName + "',interface='" + DBusDaemonInterface + "',member='NameOwnerChanged'"
+
+	if err := client.RegisterMatchRule(ctx, " "); err == nil {
+		t.Fatal("empty match rule registration succeeded")
+	}
+	if err := client.RegisterMatchRule(ctx, cacheRule); err != nil {
+		t.Fatalf("RegisterMatchRule(cache): %v", err)
+	}
+	if err := client.RegisterMatchRule(ctx, cacheRule); err != nil {
+		t.Fatalf("duplicate RegisterMatchRule(cache): %v", err)
+	}
+	if err := client.RegisterMatchRule(ctx, nocRule); err != nil {
+		t.Fatalf("RegisterMatchRule(noc): %v", err)
+	}
+
+	calls := caller.snapshot()
+	if len(calls) != 2 {
+		t.Fatalf("AddMatch calls = %d (%v), want 2 (deduped)", len(calls), registryCallMethods(calls))
+	}
+	if got := client.MatchRules(); len(got) != 2 {
+		t.Fatalf("MatchRules = %v, want 2 rules", got)
+	}
+
+	if err := client.Stop(ctx); err != nil {
+		t.Fatalf("Stop: %v", err)
+	}
+	calls = caller.snapshot()
+	var removed []string
+	for _, call := range calls {
+		if call.Method == DBusRemoveMatch && len(call.Args) == 1 {
+			if rule, ok := call.Args[0].(string); ok {
+				removed = append(removed, rule)
+			}
+		}
+	}
+	if len(removed) != 2 {
+		t.Fatalf("RemoveMatch calls = %v, want 2", removed)
+	}
+	if len(client.MatchRules()) != 0 {
+		t.Fatalf("MatchRules after Stop = %v, want empty", client.MatchRules())
+	}
+	if err := client.RegisterMatchRule(ctx, cacheRule); !errors.Is(err, ErrRegistryClosed) {
+		t.Fatalf("RegisterMatchRule after Stop = %v, want ErrRegistryClosed", err)
+	}
+}

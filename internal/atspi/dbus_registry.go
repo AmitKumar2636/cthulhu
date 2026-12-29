@@ -133,6 +133,50 @@ func (client *RegistryClient) removeMatch(ctx context.Context, rule string) erro
 	return err
 }
 
+// RegisterMatchRule installs and tracks an additional D-Bus match rule (such
+// as org.a11y.atspi.Cache or NameOwnerChanged) so Stop removes it cleanly.
+// Duplicate registrations increment the reference count without calling AddMatch
+// again.
+func (client *RegistryClient) RegisterMatchRule(ctx context.Context, rule string) error {
+	if client == nil {
+		return errors.New("AT-SPI registry client is nil")
+	}
+	rule = strings.TrimSpace(rule)
+	if rule == "" {
+		return errors.New("AT-SPI D-Bus match rule is empty")
+	}
+
+	client.mu.Lock()
+	closed := client.closed
+	client.mu.Unlock()
+	if closed {
+		return ErrRegistryClosed
+	}
+
+	if err := client.acquireOp(ctx); err != nil {
+		return err
+	}
+	defer client.releaseOp()
+
+	client.mu.Lock()
+	if client.closed {
+		client.mu.Unlock()
+		return ErrRegistryClosed
+	}
+	needMatch := client.matchCount[rule] == 0
+	client.mu.Unlock()
+
+	if needMatch {
+		if err := client.addMatch(ctx, rule); err != nil {
+			return err
+		}
+	}
+	client.mu.Lock()
+	client.matchCount[rule]++
+	client.mu.Unlock()
+	return nil
+}
+
 func isRegistrySignatureFallbackError(err error) bool {
 	kind := ClassifyDBusError(err)
 	return kind == DBusErrorUnsupported || kind == DBusErrorInvalidArgs

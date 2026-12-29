@@ -30,7 +30,7 @@
 | `7831b24e` | 2026-12-28 | Enable pure-Go native tests & session cleanup | `version_go.go` no bus-activation, `ECONNABORTED` retry in `tests/native_test_session.py` |
 | `3b175273` | 2026-12-29 | Live MATE wire, lifetime, `VisibleText`, event parity | 30 files changed (`+2,882 / -205`): `au` bitmask, `Properties.Get`, `DialP2P` ctx, 9-field cache tuple, `VisibleText`, `active-descendant-changed` |
 | `d21f9c2f` | 2026-12-29 | Cache prefetch, event flood drop, Firefox chrome | `Cache.GetItems` prefetch, drop `object:property-change:*` flood, `isFirefoxChromeAutocomplete` |
-| `35c731f8` | 2026-12-29 | **6/6 live MATE + cold Firefox parity** (`origin/go-atspi-backend`) | `TextChildren` + `\ufffc` expansion, `CaretEvent` enrichment, `owner.Document`/`owner.TopLevel` fallback, cold-session `IsEnabled=true` |
+| `35c731f8` | 2026-12-29 | Earlier narrow live MATE + cold Firefox smoke check (`origin/go-atspi-backend`, `"6/6"` shorthand; not full desktop parity) | `TextChildren` + `\ufffc` expansion, `CaretEvent` enrichment, `owner.Document`/`owner.TopLevel` fallback, cold-session `IsEnabled=true` |
 | `09e2ff55` | 2026-12-29 | Frontier-pipelined capture, wire alloc cuts, audits (HEAD) | `capture_go.go` pipeline, `sync.Pool`, [go-atspi-concurrency-audit.md](file:///home/amitkumar/Projects/cthulhu/docs/go-atspi-concurrency-audit.md), [go-atspi-upstream-parity.md](file:///home/amitkumar/Projects/cthulhu/docs/go-atspi-upstream-parity.md) |
 
 ---
@@ -100,11 +100,11 @@ Every bug below passed unit tests written against fake `DBusCaller` stubs and on
 
 - Sparse moves in the M0 projection/index layer improved from **10,057 µs → 44.3 µs** (separate from the pure-Go AT-SPI transport and pipeline work above).
 
-### 3.6 Live Parity Scoreboard (`35c731f8`)
+### 3.6 Earlier Live Parity Shorthand (`35c731f8`)
 
 | Suite | Result | Notes |
 | --- | --- | --- |
-| Live MATE + cold Firefox baseline parity | **6/6 pass** | Pure-Go `-tags atspi_purego` with cold-session `org.a11y.Status.IsEnabled = true` |
+| Live MATE + cold Firefox baseline smoke check | 6/6 targeted tests pass | Earlier `"6/6"` shorthand referred only to that narrow subset under `-tags atspi_purego` with cold-session `org.a11y.Status.IsEnabled = true` — **not** full desktop parity. See Section 6 for the 8-test private-Xvfb verification and remaining open items. |
 
 ---
 
@@ -154,3 +154,47 @@ Use this checklist before shipping any future AT-SPI2 client (Go/`godbus` or Rus
 - [ ] Check for `[no tests to run]` whenever build tags (`atspi_purego` / Cargo features) gate test files.
 - [ ] Run disposable sessions with `at-spi-bus-launcher --launch-immediately` if SELinux `Enforcing` blocks `dbus-run-session` activation, and retry transient `ECONNABORTED` (103) during `gvfs` FUSE teardown.
 - [ ] Enforce single-file ownership across parallel agents to prevent duplicate helper collisions, stray `*.test` binaries, and partial edits.
+
+---
+
+## 6. `feedback.txt` Audit, P0/P1 Fixes & Remaining Open Items
+
+The earlier `"6/6"` shorthand at `35c731f8` overstated scope: it covered only a narrow subset of live smoke tests, not full desktop parity. Following the `~/feedback.txt` audit, the P0/P1 fixes below were landed and verified with an 8-test private-Xvfb live regression run.
+
+### 6.1 Fixed Items in This Wave
+
+- **P0 — Password leak on cache-miss `CaretEvent`:** Fail closed when `Role == ""`; `FetchNode` metadata is resolved first before exposing caret text/context.
+- **P0 — Production `AddMatch` rules:** Added match rules for `org.a11y.atspi.Cache` and `org.freedesktop.DBus.NameOwnerChanged`, tracked via `RegistryClient.RegisterMatchRule` and removed on `Stop`.
+- **P0 — `prepareBusCache` decoupled from 250 ms `enrichCtx`:** Added `AbandonWait` / `ResetExpired` in `dbus_cache.go` so short enrichment timeouts do not poison or strand cache warm waits.
+- **P0 — Live cache invalidation:** `Cache.RemoveAccessible` and `DefunctStateEvent` trigger `InvalidateObject`; mutable state/name/description/children events trigger `ClearFields(CacheFieldsMutable)`.
+- **P0 — Event foreground stamping:** Passed `Foreground: adapter.Foreground` in `GoEventDispatcherConfig`, added `maybeBindForegroundWindow` + `SetForegroundWindow(epoch, winID)`, and added `Mismatch` / `Check` fields on `GoEventFilterDecision`.
+- **P1 — `GoSnapshotFetcher.batch()` 1-call error propagation:** Removed the `CallProvider` special case so single-call batch errors propagate cleanly.
+- **P1 — Capture roots:** `resolveGoDocumentRoot` now returns the outermost `TopLevel` (and stops at the registry root without an extra `Name` query); `CaptureReviewWindow` scopes to the owning top-level window via `resolveGoWindowRoot`.
+- **Hygiene:** `dialAccessibilityBusWithEnv` honors `AT_SPI_BUS_ADDRESS` directly.
+
+### 6.2 Verified 8/8 Live Test Scoreboard (Private Xvfb)
+
+Run environment: private `Xvfb` + `dbus-run-session` + `at-spi-bus-launcher --launch-immediately`, `-tags atspi_purego`, **14s** wall time, **0** stray processes. This is an **8-test private-Xvfb verification**, not full desktop parity.
+
+| Test | Duration | Result |
+| --- | ---: | --- |
+| `TestNativeFlatReview` | 0.05s | PASS |
+| `TestNativeTerminalFlatReview` | 0.02s | PASS |
+| `TestNativeGUIListTableSpeech` | 0.07s | PASS |
+| `TestNativeFirefoxBaseline` | 0.88s | PASS |
+| `TestNativeGUITablePresentation` | 0.05s | PASS |
+| `TestNativeGUITableScreenLockRecovery` | 0.15s | PASS |
+| `TestNativeGUIListTableFocus` | 0.05s | PASS |
+| `TestNativeGUITableMultiselectionFocus` | 0.04s | PASS |
+
+### 6.3 Remaining Open Items
+
+- `TestNativeTreeCaptureDefunctAndShutdownInvalidation` passes list-item position, clipped text, and all of `assertNativeBrailleRouting`, currently stops at `waitForSoundGeometry` (live event `SoundGeometry` not yet wired).
+- `TestNativeGUITableMultiselectionFocus` `multi=True, list_role=True` variant is not yet passing.
+- Owner-loop decoupling (async capture / prefetch / `enrichEvent` workers).
+- Full `replacesForegroundWindow` + wiring `Classify` in `NewGoAdapter`.
+- Remaining missing event subsystems (chat/notifications, live regions, window title watcher, `PopupFor`, `captureTextAttributes`, `DocumentPage`/selected tabs, 19 provider quirks).
+- `version_go.go` hardcoded `2.62.0` fallback.
+- 49 `internal/atspi/*_test.go` files still gated behind `//go:build !atspi_purego`.
+- Author-header attribution audit for AI/OpenCode-authored files.
+- Upstream `testing` sync (`35` commits beyond `ce3e4c7a`).

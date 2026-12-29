@@ -148,6 +148,17 @@ const CacheFieldsAll = CacheFieldObject |
 	CacheFieldDescription |
 	CacheFieldStates
 
+// CacheFieldsMutable identifies the cache item fields that commonly change
+// after initial Cache.GetItems population and should be cleared when an
+// invalidation event reports a change without supplying the new value.
+const CacheFieldsMutable = CacheFieldParent |
+	CacheFieldIndexInParent |
+	CacheFieldChildCount |
+	CacheFieldName |
+	CacheFieldRole |
+	CacheFieldDescription |
+	CacheFieldStates
+
 // Has reports whether field is explicitly present.
 func (fields CacheItemField) Has(field CacheItemField) bool {
 	return fields&field != 0
@@ -176,6 +187,9 @@ func CachedItemFromCacheItem(item CacheItem) CachedCacheItem {
 func cloneCacheItem(item CacheItem) CacheItem {
 	item.Interfaces = append([]string(nil), item.Interfaces...)
 	item.States = append([]uint32(nil), item.States...)
+	if item.Children != nil {
+		item.Children = append([]DBusObjRef(nil), item.Children...)
+	}
 	return item
 }
 
@@ -470,6 +484,11 @@ func (cache *ProviderCache) MarkDisabled() {
 // FailGetItems applies a failed GetItems outcome. Unsupported or malformed
 // cache peers are marked unsupported once; timeouts, unanswered calls, and
 // transient service loss use the one-time expired state.
+//
+// Callers must not pass their own short waiter context error
+// (context.Canceled / context.DeadlineExceeded) into FailGetItems; use
+// AbandonWait instead so a transient caller cancellation does not mark the
+// cache expired for later captures.
 func (cache *ProviderCache) FailGetItems(err error) {
 	if cache == nil {
 		return
@@ -489,6 +508,42 @@ func (cache *ProviderCache) FailGetItems(err error) {
 	default:
 		cache.state = CacheStateExpired
 	}
+}
+
+// AbandonWait stops waiting on an in-flight GetItems attempt without marking
+// the cache expired. Use this when a caller's own context expires or is
+// canceled before the RPC outcome is known. It is a no-op outside
+// CacheStatePending.
+func (cache *ProviderCache) AbandonWait() {
+	if cache == nil {
+		return
+	}
+	cache.mu.Lock()
+	defer cache.mu.Unlock()
+	if cache.state != CacheStatePending {
+		return
+	}
+	cache.state = CacheStateUnknown
+	cache.wait.GetItemsPending = false
+}
+
+// ResetExpired clears CacheStateExpired back to CacheStateUnknown so a future
+// capture can retry GetItems. It leaves ready, pending, disabled, and
+// unsupported caches untouched and reports whether the state was reset.
+func (cache *ProviderCache) ResetExpired() bool {
+	if cache == nil {
+		return false
+	}
+	cache.mu.Lock()
+	defer cache.mu.Unlock()
+	if cache.state != CacheStateExpired {
+		return false
+	}
+	cache.state = CacheStateUnknown
+	cache.wait.WaitExpired = false
+	cache.wait.GetItemsPending = false
+	cache.wait.GetItemsFinished = false
+	return true
 }
 
 // MarkWaitExpired records that the bounded preparation budget was exhausted.
@@ -607,6 +662,72 @@ func (cache *ProviderCache) CachedItem(id ObjectID) (CachedCacheItem, bool) {
 	}
 	item.Item = cloneCacheItem(item.Item)
 	return item, true
+}
+
+// InvalidateObject evicts id from the cache and reports whether it was present.
+func (cache *ProviderCache) InvalidateObject(id ObjectID) bool {
+	if cache == nil {
+		return false
+	}
+	cache.mu.Lock()
+	defer cache.mu.Unlock()
+	_, removed := cache.items[id]
+	delete(cache.items, id)
+	return removed
+}
+
+// ClearFields clears the field presence flags in mask for id and zeroes the
+// corresponding cached values so consumers fall back to live D-Bus queries
+// instead of reading stale data. If no fields remain present, id is evicted.
+// It reports whether id was present in the cache.
+func (cache *ProviderCache) ClearFields(id ObjectID, mask CacheItemField) bool {
+	if cache == nil || mask == 0 {
+		return false
+	}
+	cache.mu.Lock()
+	defer cache.mu.Unlock()
+	entry, ok := cache.items[id]
+	if !ok {
+		return false
+	}
+	entry.Fields &^= mask
+	if entry.Fields == 0 {
+		delete(cache.items, id)
+		return true
+	}
+	if mask.Has(CacheFieldObject) {
+		entry.Item.Object = DBusObjRef{}
+	}
+	if mask.Has(CacheFieldApplication) {
+		entry.Item.Application = DBusObjRef{}
+	}
+	if mask.Has(CacheFieldParent) {
+		entry.Item.Parent = DBusObjRef{}
+	}
+	if mask.Has(CacheFieldIndexInParent) {
+		entry.Item.IndexInParent = 0
+	}
+	if mask.Has(CacheFieldChildCount) {
+		entry.Item.ChildCount = 0
+		entry.Item.Children = nil
+	}
+	if mask.Has(CacheFieldInterfaces) {
+		entry.Item.Interfaces = nil
+	}
+	if mask.Has(CacheFieldName) {
+		entry.Item.Name = ""
+	}
+	if mask.Has(CacheFieldRole) {
+		entry.Item.Role = 0
+	}
+	if mask.Has(CacheFieldDescription) {
+		entry.Item.Description = ""
+	}
+	if mask.Has(CacheFieldStates) {
+		entry.Item.States = nil
+	}
+	cache.items[id] = entry
+	return true
 }
 
 // Items returns a stable copy of all cached entries.

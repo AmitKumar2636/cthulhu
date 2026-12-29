@@ -730,6 +730,169 @@ func TestCachePrivateBusSignals(t *testing.T) {
 	}
 }
 
+func TestCacheAbandonWaitAndResetExpired(t *testing.T) {
+	lookup := cacheLookup(map[string]string{})
+
+	// AbandonWait reverts pending -> unknown without setting WaitExpired.
+	cache := NewProviderCacheWithLookup(":1.42", 1, lookup)
+	if !cache.BeginGetItems(CacheLayoutGetItemsStatus) {
+		t.Fatal("BeginGetItems failed")
+	}
+	cache.AbandonWait()
+	if cache.State() != CacheStateUnknown || cache.WaitState().GetItemsPending || cache.WaitState().WaitExpired {
+		t.Fatalf("after AbandonWait: state=%v wait=%#v", cache.State(), cache.WaitState())
+	}
+	if !cache.Awaiting() {
+		t.Fatal("cache after AbandonWait should still be awaiting")
+	}
+	if !cache.BeginGetItems(CacheLayoutLegacy) {
+		t.Fatal("BeginGetItems failed after AbandonWait")
+	}
+
+	// AbandonWait is a no-op outside CacheStatePending.
+	ready := NewProviderCacheWithLookup(":1.42", 1, lookup)
+	if err := ready.CompleteGetItems(nil); err != nil {
+		t.Fatal(err)
+	}
+	ready.AbandonWait()
+	if ready.State() != CacheStateReady {
+		t.Fatalf("AbandonWait modified ready state: %v", ready.State())
+	}
+
+	unsupported := NewProviderCacheWithLookup(":1.42", 1, lookup)
+	unsupported.FailGetItems(dbus.Error{Name: "org.freedesktop.DBus.Error.UnknownInterface"})
+	unsupported.AbandonWait()
+	if unsupported.State() != CacheStateUnsupported {
+		t.Fatalf("AbandonWait modified unsupported state: %v", unsupported.State())
+	}
+
+	// ResetExpired resets only CacheStateExpired.
+	expired := NewProviderCacheWithLookup(":1.42", 1, lookup)
+	expired.BeginGetItems(CacheLayoutLegacy)
+	expired.FailGetItems(context.DeadlineExceeded)
+	if expired.State() != CacheStateExpired || !expired.WaitState().WaitExpired {
+		t.Fatalf("expected expired state, got %v %#v", expired.State(), expired.WaitState())
+	}
+	if !expired.ResetExpired() {
+		t.Fatal("ResetExpired returned false for expired cache")
+	}
+	if expired.State() != CacheStateUnknown || expired.WaitState().WaitExpired || expired.WaitState().GetItemsPending || expired.WaitState().GetItemsFinished {
+		t.Fatalf("after ResetExpired: state=%v wait=%#v", expired.State(), expired.WaitState())
+	}
+	if expired.ResetExpired() {
+		t.Fatal("ResetExpired returned true for unknown cache")
+	}
+	if ready.ResetExpired() || unsupported.ResetExpired() {
+		t.Fatal("ResetExpired reset non-expired cache")
+	}
+
+	var nilCache *ProviderCache
+	nilCache.AbandonWait()
+	if nilCache.ResetExpired() {
+		t.Fatal("nil ResetExpired returned true")
+	}
+}
+
+func TestCacheInvalidateObjectAndClearFields(t *testing.T) {
+	lookup := cacheLookup(map[string]string{})
+	cache := NewProviderCacheWithLookup(":1.42", 1, lookup)
+	items, err := DecodeCacheItems([]any{validCacheItemTuple()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := cache.CompleteGetItems(items); err != nil {
+		t.Fatal(err)
+	}
+	id := ObjectID{BusName: ":1.42", Path: "/org/a11y/atspi/accessible/root"}
+
+	if cache.ClearFields(id, 0) {
+		t.Fatal("ClearFields with zero mask returned true")
+	}
+	if !cache.ClearFields(id, CacheFieldsMutable) {
+		t.Fatal("ClearFields(CacheFieldsMutable) returned false")
+	}
+	got, ok := cache.CachedItem(id)
+	if !ok {
+		t.Fatal("ClearFields(CacheFieldsMutable) evicted item unexpectedly")
+	}
+	if !got.Has(CacheFieldObject) || !got.Has(CacheFieldApplication) || !got.Has(CacheFieldInterfaces) {
+		t.Fatalf("immutable fields cleared unexpectedly: %#x", got.Fields)
+	}
+	for _, field := range []CacheItemField{
+		CacheFieldParent, CacheFieldIndexInParent, CacheFieldChildCount,
+		CacheFieldName, CacheFieldRole, CacheFieldDescription, CacheFieldStates,
+	} {
+		if got.Has(field) {
+			t.Fatalf("mutable field %#x still marked present", field)
+		}
+	}
+	if got.Item.Name != "" || got.Item.Description != "" || got.Item.Role != 0 ||
+		got.Item.ChildCount != 0 || got.Item.IndexInParent != 0 || len(got.Item.States) != 0 ||
+		got.Item.Parent != (DBusObjRef{}) {
+		t.Fatalf("cleared mutable values retained stale data: %#v", got.Item)
+	}
+
+	// Clearing all remaining fields evicts the entry.
+	if !cache.ClearFields(id, CacheFieldsAll) {
+		t.Fatal("ClearFields(CacheFieldsAll) returned false")
+	}
+	if _, ok := cache.CachedItem(id); ok {
+		t.Fatal("ClearFields(CacheFieldsAll) left item behind")
+	}
+	if cache.ClearFields(id, CacheFieldName) {
+		t.Fatal("ClearFields returned true for missing item")
+	}
+
+	// InvalidateObject evicts present item and returns false when absent.
+	if err := cache.CompleteGetItems(items); err != nil {
+		t.Fatal(err)
+	}
+	if !cache.InvalidateObject(id) {
+		t.Fatal("InvalidateObject returned false for present item")
+	}
+	if _, ok := cache.CachedItem(id); ok {
+		t.Fatal("InvalidateObject retained item")
+	}
+	if cache.InvalidateObject(id) {
+		t.Fatal("InvalidateObject returned true for absent item")
+	}
+
+	var nilCache *ProviderCache
+	if nilCache.InvalidateObject(id) || nilCache.ClearFields(id, CacheFieldName) {
+		t.Fatal("nil cache reported mutation")
+	}
+
+	// Legacy 9-field Children slice is cloned on read.
+	childRef := []any{":1.42", dbus.ObjectPath("/org/a11y/atspi/accessible/child")}
+	legacy := []any{
+		[]any{":1.42", dbus.ObjectPath("/org/a11y/atspi/accessible/root")},
+		[]any{":1.42", dbus.ObjectPath("/org/a11y/atspi/accessible/root")},
+		[]any{"", dbus.ObjectPath("/org/a11y/atspi/null")},
+		[]any{childRef},
+		[]string{"org.a11y.atspi.Accessible"},
+		"Root",
+		uint32(75),
+		"",
+		[]uint32{},
+	}
+	legacyItems, err := DecodeCacheItems([]any{legacy})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := cache.CompleteGetItems(legacyItems); err != nil {
+		t.Fatal(err)
+	}
+	read1, ok := cache.CachedItem(id)
+	if !ok || len(read1.Item.Children) != 1 {
+		t.Fatalf("legacy item = %#v, ok=%v", read1, ok)
+	}
+	read1.Item.Children[0].BusName = "mutated"
+	read2, _ := cache.CachedItem(id)
+	if read2.Item.Children[0].BusName != ":1.42" {
+		t.Fatalf("legacy Children slice mutated through returned copy: %#v", read2.Item.Children)
+	}
+}
+
 func waitTestSignal(t *testing.T, signals <-chan *dbus.Signal, name string) *dbus.Signal {
 	t.Helper()
 	deadline := time.NewTimer(5 * time.Second)

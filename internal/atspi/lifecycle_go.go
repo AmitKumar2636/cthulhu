@@ -29,6 +29,9 @@ const (
 	defaultGoEnrichTimeout     = 250 * time.Millisecond
 	defaultGoIdleFlushInterval = 50 * time.Millisecond
 	maxGoRetainedFocus         = 16
+
+	atspiCacheMatchRule      = "type='signal',interface='" + CacheInterface + "'"
+	dbusNameOwnerChangedRule = "type='signal',sender='" + DBusDaemonBusName + "',interface='" + DBusDaemonInterface + "',member='NameOwnerChanged'"
 )
 
 // ErrGoAdapterStopped is returned when a capture is rejected or interrupted
@@ -214,6 +217,7 @@ func NewGoAdapter(cfg GoAdapterConfig) *GoAdapter {
 	})
 	adapter.dispatcher = NewGoEventDispatcher(GoEventDispatcherConfig{
 		Filter:     adapter.filter.AllowEvent,
+		Foreground: adapter.Foreground,
 		Invalidate: adapter.invalidateFromEvent,
 		Enrich:     adapter.enrichEvent,
 		IsSecure:   adapter.isSecureInputActive,
@@ -421,34 +425,52 @@ func (a *GoAdapter) isRetainedDocumentObject(run *goAdapterRun, id ObjectID) boo
 	return false
 }
 
+func (a *GoAdapter) lookupCachedSnapshotWithParentStopAtRegistry(id ObjectID) (Snapshot, ObjectID, bool) {
+	if id.BusName == ATSPIRegistryBusName && id.Path == ATSPIRootPath {
+		return Snapshot{BusName: id.BusName, Path: id.Path, Role: "application"}, ObjectID{}, true
+	}
+	return a.lookupCachedSnapshotWithParent(id)
+}
+
 func (a *GoAdapter) resolveGoDocumentRoot(ctx context.Context, run *goAdapterRun, focus ObjectID) (ObjectID, error) {
 	if !a.isRetainedDocumentObject(run, focus) {
 		return ObjectID{}, fmt.Errorf("%w: document focus bus %q path %q", ErrObjectNotFound, focus.BusName, focus.Path)
 	}
-	if snap, _, ok := a.lookupCachedSnapshotWithParent(focus); ok {
-		if snap.Defunct {
-			return ObjectID{}, fmt.Errorf("%w: %s", ErrDocumentRetired, focus.Path)
-		}
-		if IsWebDocumentRole(snap.Role) {
-			return focus, nil
-		}
-	} else if roleValues, err := run.documentOps.call(ctx, DBusCall{
-		BusName: focus.BusName,
-		Path:    dbus.ObjectPath(focus.Path),
-		Method:  ATSPIAccessibleGetRoleName,
-	}); err == nil {
-		if role, decErr := decodeGoStringReply(roleValues, "GetRoleName"); decErr == nil && IsWebDocumentRole(sanitizeSnapshotField(role)) {
-			return focus, nil
-		}
+	if snap, _, ok := a.lookupCachedSnapshotWithParent(focus); ok && snap.Defunct {
+		return ObjectID{}, fmt.Errorf("%w: %s", ErrDocumentRetired, focus.Path)
 	}
-	docCtx, err := run.documentOps.ResolveDocumentContext(ctx, focus, a.lookupCachedSnapshotWithParent)
+	docCtx, err := run.documentOps.ResolveDocumentContext(ctx, focus, a.lookupCachedSnapshotWithParentStopAtRegistry)
 	if err != nil {
 		return ObjectID{}, err
 	}
 	if !docCtx.InDocument() {
 		return ObjectID{}, ErrNotInDocument
 	}
+	if docCtx.TopLevel.Valid() {
+		return docCtx.TopLevel, nil
+	}
 	return docCtx.Document, nil
+}
+
+func (a *GoAdapter) resolveGoWindowRoot(ctx context.Context, run *goAdapterRun, focus ObjectID) ObjectID {
+	fallback := ObjectID{BusName: ATSPIRegistryBusName, Path: ATSPIRootPath}
+	if !focus.Valid() || focus.Path == ATSPIRootPath || focus.BusName == ATSPIRegistryBusName {
+		return fallback
+	}
+	if snap, _, ok := a.lookupCachedSnapshotWithParent(focus); ok && isGoTopLevelWindowRole(snap.Role) {
+		return focus
+	}
+	if run != nil && run.documentOps != nil {
+		if docCtx, err := run.documentOps.ResolveDocumentContext(ctx, focus, a.lookupCachedSnapshotWithParentStopAtRegistry); err == nil && docCtx.Window.Valid() {
+			return docCtx.Window
+		}
+	}
+	if run != nil && run.registry != nil {
+		if winID := a.resolveGoWindowAncestor(ctx, run, focus); winID.Valid() {
+			return winID
+		}
+	}
+	return fallback
 }
 
 func isEnrichableEventType(eventType string) bool {
@@ -676,6 +698,7 @@ func (a *GoAdapter) enrichEvent(raw ATSPIEvent, ev *Event) {
 				}
 			}
 			a.populateGoEventWindowDescription(nil, nil, ev, false)
+			a.maybeBindForegroundWindow(ev)
 			if cached.Role != "" {
 				return
 			}
@@ -692,8 +715,24 @@ func (a *GoAdapter) enrichEvent(raw ATSPIEvent, ev *Event) {
 		return
 	}
 	if eventType == CaretEvent {
-		if cached, ok := a.lookupCachedSnapshot(id); ok {
-			mergeEnrichedSnapshot(&ev.Source, cached, eventType, ev.Detail1)
+		if hasCachedSnapshot {
+			mergeEnrichedSnapshot(&ev.Source, cachedSnapshot, eventType, ev.Detail1)
+		}
+		if ev.Source.Role == "" || !hasCachedSnapshot {
+			res, err := run.snapshotFetcher.FetchNode(enrichCtx, id, GoSnapshotOptions{
+				SkipChildren:            true,
+				IncludeBounds:           false,
+				IncludeText:             false,
+				IncludeActions:          false,
+				IncludeDocumentMetadata: true,
+			})
+			if err != nil || a.isSecureInputActive() {
+				return
+			}
+			mergeEnrichedSnapshot(&ev.Source, res.Snapshot, eventType, ev.Detail1)
+			if strings.TrimSpace(ev.Source.Role) == "" {
+				return
+			}
 		}
 		a.enrichGoBrailleLine(enrichCtx, run, id, ev, ev.Detail1)
 		if !ev.Window.Valid() {
@@ -777,6 +816,7 @@ func (a *GoAdapter) enrichEvent(raw ATSPIEvent, ev *Event) {
 				}
 			}
 			a.populateGoEventWindowDescription(enrichCtx, run, ev, true)
+			a.maybeBindForegroundWindow(ev)
 			return
 		}
 	}
@@ -808,6 +848,57 @@ func (a *GoAdapter) enrichEvent(raw ATSPIEvent, ev *Event) {
 		}
 	}
 	a.populateGoEventWindowDescription(enrichCtx, run, ev, true)
+	a.maybeBindForegroundWindow(ev)
+}
+
+func (a *GoAdapter) maybeBindForegroundWindow(ev *Event) {
+	if a == nil || ev == nil || ev.Type != WindowActivatedEvent {
+		return
+	}
+	fg := a.Foreground()
+	if !fg.Client.Known || fg.Client.PID <= 0 || fg.Epoch == 0 {
+		return
+	}
+	if ev.Foreground.Epoch != 0 && ev.Foreground.Epoch != fg.Epoch {
+		return
+	}
+	pid := ev.Source.ApplicationPID
+	if pid <= 0 && ev.Source.ID().Valid() {
+		if cached, ok := a.lookupCachedSnapshot(ev.Source.ID()); ok {
+			pid = cached.ApplicationPID
+		}
+	}
+	if pid != fg.Client.PID {
+		return
+	}
+	winID := ev.Window
+	if !winID.Valid() {
+		if resolved, _, found := resolveGoEventWindow(*ev, ev.Source); found {
+			winID = resolved
+			ev.Window = resolved
+		} else if isGoWindowRole(ev.Source.Role) && ev.Source.ID().Valid() {
+			winID = ev.Source.ID()
+			ev.Window = winID
+		}
+	}
+	if !winID.Valid() {
+		return
+	}
+	a.stateMu.Lock()
+	cur := a.Foreground()
+	matched := cur.Epoch == fg.Epoch && cur.Client.Known && cur.Client.PID == pid
+	if matched {
+		a.foregroundWindow = winID
+	}
+	a.stateMu.Unlock()
+	if !matched || a.filter == nil {
+		return
+	}
+	if a.filter.Epoch() < cur.Epoch {
+		a.filter.SetForeground(GoForegroundState{Foreground: cur, Window: winID})
+		return
+	}
+	a.filter.SetForegroundWindow(cur.Epoch, winID)
 }
 
 func (a *GoAdapter) populateGoEventWindowDescription(ctx context.Context, run *goAdapterRun, ev *Event, allowDBus bool) {
@@ -919,7 +1010,7 @@ func (a *GoAdapter) enrichGoBrailleLineSnapshot(ctx context.Context, run *goAdap
 	if a == nil || run == nil || run.textClient == nil || snap == nil || ctx == nil {
 		return
 	}
-	if snap.Defunct || isPasswordRole(snap.Role) || a.isSecureInputActive() || ctx.Err() != nil {
+	if snap.Defunct || strings.TrimSpace(snap.Role) == "" || isPasswordRole(snap.Role) || a.isSecureInputActive() || ctx.Err() != nil {
 		return
 	}
 	if caretOffset < 0 {
@@ -1298,7 +1389,40 @@ func applyMirrorEventToTree(tree *AccessibleTree, busName string, ev MirrorEvent
 	return repairs, len(repairs) > 0 || after != before
 }
 
+func (a *GoAdapter) invalidateProviderCacheFromEvent(raw ATSPIEvent) {
+	run := a.currentRun()
+	if run == nil || run.registry == nil {
+		return
+	}
+	busName := sanitizeSnapshotField(eventBusName(raw))
+	if busName == "" || raw.Source.Path == "" {
+		return
+	}
+	id := NewObjectID(busName, string(raw.Source.Path))
+	if !id.Valid() {
+		return
+	}
+	cache := run.registry.Cache(busName)
+	if cache == nil {
+		return
+	}
+	eventType := strings.ToLower(strings.TrimSpace(sanitizeSnapshotField(raw.Type)))
+	if eventType == "" && raw.Interface != "" && raw.Member != "" {
+		eventType = strings.ToLower(strings.TrimSpace(sanitizeSnapshotField(ATSPIEventType(raw.Interface, raw.Member, ""))))
+	}
+	switch {
+	case eventType == DefunctStateEvent:
+		cache.InvalidateObject(id)
+	case strings.HasPrefix(eventType, "object:state-changed:"),
+		eventType == AccessibleNameEvent,
+		eventType == "object:property-change:accessible-description",
+		strings.HasPrefix(eventType, "object:children-changed:"):
+		cache.ClearFields(id, CacheFieldsMutable)
+	}
+}
+
 func (a *GoAdapter) invalidateFromEvent(raw ATSPIEvent) []Repair {
+	a.invalidateProviderCacheFromEvent(raw)
 	mirrorEv, ok := MirrorEventFromATSPI(raw)
 	if !ok {
 		return nil
@@ -1472,6 +1596,14 @@ func (a *GoAdapter) Start(ctx context.Context) error {
 		}
 		if err := registryClient.RegisterEvent(ctx, eventType, nil); err != nil {
 			return errors.Join(err, cleanupPartial())
+		}
+	}
+	for _, rule := range []string{atspiCacheMatchRule, dbusNameOwnerChangedRule} {
+		if err := ctx.Err(); err != nil {
+			return errors.Join(err, cleanupPartial())
+		}
+		if err := registryClient.RegisterMatchRule(ctx, rule); err != nil {
+			slog.Warn("pure-Go AT-SPI AddMatch rule registration failed; continuing", "rule", rule, "error", err)
 		}
 	}
 	if err := ctx.Err(); err != nil {
@@ -1787,7 +1919,13 @@ func (a *GoAdapter) handleSignalOnOwner(run *goAdapterRun, item goQueuedSignal) 
 		} else if iface == CacheInterface {
 			if sig.Sender != "" {
 				if cache := run.registry.Cache(sig.Sender); cache != nil {
-					_, _ = cache.ApplyCacheSignal(sig)
+					if member == "RemoveAccessible" {
+						if ref, _, err := cache.ApplyRemoveAccessibleValues(sig.Body); err == nil && !ref.IsZero() {
+							cache.InvalidateObject(ref.ObjectID())
+						}
+					} else {
+						_, _ = cache.ApplyCacheSignal(sig)
+					}
 				}
 			}
 			if a.cfg.HandleSignal != nil {
@@ -2037,31 +2175,40 @@ func (a *GoAdapter) prepareBusCache(ctx context.Context, run *goAdapterRun, busN
 	if !cache.BeginGetItems(CacheLayoutLegacy) {
 		return
 	}
-	route, err := run.registry.ResolveRoute(ctx, busName)
-	if err != nil {
-		cache.FailGetItems(err)
-		return
-	}
 	// Use route.Caller directly so a slow/unsupported Cache.GetItems does not
 	// trip the provider's hung-breaker for ordinary per-node fetches.
-	// Allow a slightly wider cold budget (bounded by caller ctx) so large
-	// browser documents do not spuriously time out before returning the cache.
+	// Decouple the RPC deadline from short caller contexts (such as
+	// enrichEvent's 250ms enrichCtx) so a caller timing out does not
+	// permanently expire the provider cache.
 	getItemsTimeout := a.captureTimeout()
 	if getItemsTimeout < 2*time.Second {
 		getItemsTimeout = 2 * time.Second
 	}
-	callCtx, cancel := context.WithTimeout(ctx, getItemsTimeout)
-	values, err := route.Caller.Call(callCtx, DBusCall{
-		BusName: busName,
-		Path:    dbus.ObjectPath(CachePath),
-		Method:  CacheGetItemsMethod,
-	})
-	cancel()
-	if ctx.Err() != nil {
-		cache.FailGetItems(ctx.Err())
-		return
+	callCtx, cancel := context.WithTimeout(run.ctx, getItemsTimeout)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		defer cancel()
+		route, err := run.registry.ResolveRoute(callCtx, busName)
+		if err != nil {
+			cache.FailGetItems(err)
+			return
+		}
+		values, callErr := route.Caller.Call(callCtx, DBusCall{
+			BusName: busName,
+			Path:    dbus.ObjectPath(CachePath),
+			Method:  CacheGetItemsMethod,
+		})
+		if callErr != nil && callCtx.Err() != nil {
+			cache.FailGetItems(callCtx.Err())
+			return
+		}
+		_ = cache.ApplyGetItemsReply(values, callErr)
+	}()
+	select {
+	case <-done:
+	case <-ctx.Done():
 	}
-	_ = cache.ApplyGetItemsReply(values, err)
 }
 
 func (a *GoAdapter) prepareCacheForRoot(run *goAdapterRun, root ObjectID) func(context.Context, ObjectID) error {
@@ -2134,6 +2281,8 @@ func (a *GoAdapter) handleCaptureRequest(run *goAdapterRun, req goCaptureRequest
 			return
 		}
 		captureRoot = resolved
+	} else if req.kind == goCaptureReviewWindow {
+		captureRoot = a.resolveGoWindowRoot(capCtx, run, req.root)
 	}
 
 	var prevTree *AccessibleTree
@@ -2350,14 +2499,13 @@ func (a *GoAdapter) CaptureDesktop(ctx context.Context) (*AccessibleTree, error)
 	return a.submitCapture(ctx, goCaptureDesktop, root, "", "desktop")
 }
 
-// CaptureReviewWindow captures the focused application's window subtree from
-// the desktop root, matching the legacy adapter's review capture contract.
+// CaptureReviewWindow captures the focused application's owning window subtree
+// (falling back to the desktop root if no owning window can be resolved).
 func (a *GoAdapter) CaptureReviewWindow(ctx context.Context, focus ObjectID) (*AccessibleTree, error) {
 	if !focus.Valid() {
 		return nil, errors.New("capture AT-SPI review window: invalid focus")
 	}
-	root := ObjectID{BusName: ATSPIRegistryBusName, Path: ATSPIRootPath}
-	return a.submitCapture(ctx, goCaptureReviewWindow, root, focus.BusName, "review window")
+	return a.submitCapture(ctx, goCaptureReviewWindow, focus, focus.BusName, "review window")
 }
 
 // CaptureDocument captures document semantics without full text range work.

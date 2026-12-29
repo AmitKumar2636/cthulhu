@@ -21,6 +21,16 @@ type GoEventDispatcherConfig struct {
 	// queueing. Returning false drops the event. Always called with no lock held.
 	Filter func(Event) bool
 
+	// Classify optionally evaluates events with full mismatch diagnostics
+	// before deferred selection handling or queueing. When set, it takes
+	// precedence over Filter. Always called with no lock held.
+	Classify func(Event) GoEventFilterDecision
+
+	// Foreground optionally returns the current foreground state to stamp onto
+	// decoded events whose Foreground.Epoch is zero. Always called with no lock
+	// held.
+	Foreground func() ForegroundState
+
 	// Invalidate optionally runs before enriching, filtering, and queueing
 	// (for example to wire AccessibleTree.ApplyMirrorEvent). Always called with
 	// no lock held.
@@ -57,6 +67,8 @@ type GoEventDispatcher struct {
 	mu            sync.Mutex
 	now           func() time.Time
 	filter        func(Event) bool
+	classify      func(Event) GoEventFilterDecision
+	foreground    func() ForegroundState
 	invalidate    func(raw ATSPIEvent) []Repair
 	enrich        func(raw ATSPIEvent, ev *Event)
 	onSecureReset func(newEpoch uint64)
@@ -75,6 +87,8 @@ func NewGoEventDispatcher(cfg GoEventDispatcherConfig) *GoEventDispatcher {
 		events:        make(chan Event, eventQueueCapacity),
 		now:           now,
 		filter:        cfg.Filter,
+		classify:      cfg.Classify,
+		foreground:    cfg.Foreground,
 		invalidate:    cfg.Invalidate,
 		enrich:        cfg.Enrich,
 		onSecureReset: cfg.OnSecureReset,
@@ -118,6 +132,20 @@ func (d *GoEventDispatcher) AdvanceSecureEpoch() uint64 {
 func (d *GoEventDispatcher) SetFilter(filter func(Event) bool) {
 	d.mu.Lock()
 	d.filter = filter
+	d.mu.Unlock()
+}
+
+// SetClassify replaces the optional event classifier callback.
+func (d *GoEventDispatcher) SetClassify(classify func(Event) GoEventFilterDecision) {
+	d.mu.Lock()
+	d.classify = classify
+	d.mu.Unlock()
+}
+
+// SetForeground replaces the optional foreground state provider callback.
+func (d *GoEventDispatcher) SetForeground(foreground func() ForegroundState) {
+	d.mu.Lock()
+	d.foreground = foreground
 	d.mu.Unlock()
 }
 
@@ -198,6 +226,8 @@ func (d *GoEventDispatcher) Dispatch(raw ATSPIEvent, epoch uint64) (enqueued boo
 	d.mu.Lock()
 	now := d.now
 	filter := d.filter
+	classify := d.classify
+	foreground := d.foreground
 	invalidate := d.invalidate
 	enrich := d.enrich
 	d.mu.Unlock()
@@ -206,6 +236,9 @@ func (d *GoEventDispatcher) Dispatch(raw ATSPIEvent, epoch uint64) (enqueued boo
 	event, err := DecodeGoEvent(raw, captured)
 	if err != nil {
 		return false, nil, err
+	}
+	if foreground != nil && event.Foreground.Epoch == 0 {
+		event.Foreground = foreground()
 	}
 
 	if invalidate != nil {
@@ -224,7 +257,18 @@ func (d *GoEventDispatcher) Dispatch(raw ATSPIEvent, epoch uint64) (enqueued boo
 		return false, repairs, nil
 	}
 	applyGoFirefoxAutocomplete(&event.Source)
-	if filter != nil && !filter(event) {
+	if classify != nil {
+		decision := classify(event)
+		if decision.Mismatch {
+			event.ForegroundMismatch = true
+			if event.Type == WindowActivatedEvent && decision.Check != (ForegroundCheck{}) {
+				event.ForegroundCheck = decision.Check
+			}
+		}
+		if !decision.Allow {
+			return false, repairs, nil
+		}
+	} else if filter != nil && !filter(event) {
 		return false, repairs, nil
 	}
 
