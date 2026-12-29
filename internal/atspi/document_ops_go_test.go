@@ -9,6 +9,7 @@ import (
 	"crypto/sha256"
 	"errors"
 	"fmt"
+	"math"
 	"sync"
 	"testing"
 
@@ -505,6 +506,7 @@ func TestGoDocumentOpsSoundGeometryAndBranchOrder(t *testing.T) {
 	fake.nodes[parent] = &fakeDocNode{
 		role:     "document web",
 		children: []ObjectID{c0, c1},
+		states:   []uint32{ATSPIStateVisible, ATSPIStateShowing},
 		extents:  ATSPIRect{X: 10, Y: 20, Width: 300, Height: 200},
 	}
 
@@ -554,4 +556,248 @@ func TestGoDocumentOpsSoundGeometryAndBranchOrder(t *testing.T) {
 	if err := ops.CheckBranchOrder(context.Background(), parent, []ObjectID{c1, c0}); !errors.Is(err, ErrIncompleteTree) {
 		t.Fatalf("CheckBranchOrder mismatch err = %v, want ErrIncompleteTree", err)
 	}
+}
+
+func TestGoDocumentOpsCaptureSoundGeometryParity(t *testing.T) {
+	const bus = ":1.97"
+	frameID := NewObjectID(bus, "/frame")
+	panelID := NewObjectID(bus, "/frame/panel")
+	btnID := NewObjectID(bus, "/frame/panel/btn")
+	hiddenFrameID := NewObjectID(bus, "/hidden_frame")
+	btnInHiddenID := NewObjectID(bus, "/hidden_frame/btn")
+
+	visShow := []uint32{ATSPIStateVisible, ATSPIStateShowing}
+	visOnly := []uint32{ATSPIStateVisible}
+	showOnly := []uint32{ATSPIStateShowing}
+
+	t.Run("visible and showing object inside frame", func(t *testing.T) {
+		fake := newFakeDocCaller()
+		fake.nodes[frameID] = &fakeDocNode{
+			role:    "frame",
+			states:  visShow,
+			extents: ATSPIRect{X: 0, Y: 0, Width: 800, Height: 600},
+		}
+		fake.nodes[panelID] = &fakeDocNode{
+			role:   "panel",
+			parent: frameID,
+			states: visShow,
+		}
+		fake.nodes[btnID] = &fakeDocNode{
+			role:    "button",
+			parent:  panelID,
+			states:  visShow,
+			extents: ATSPIRect{X: 100, Y: 50, Width: 80, Height: 24},
+		}
+		ops := NewGoDocumentOps(fake, nil)
+
+		geom, err := ops.CaptureSoundGeometry(context.Background(), btnID, nil, nil)
+		if err != nil {
+			t.Fatalf("CaptureSoundGeometry failed: %v", err)
+		}
+		wantObj := Rectangle{X: 100, Y: 50, Width: 80, Height: 24}
+		wantRef := Rectangle{X: 0, Y: 0, Width: 800, Height: 600}
+		if !geom.ObjectKnown || geom.Object != wantObj {
+			t.Fatalf("Object = (%+v, known=%v), want (%+v, true)", geom.Object, geom.ObjectKnown, wantObj)
+		}
+		if !geom.ReferenceKnown || geom.Reference != wantRef {
+			t.Fatalf("Reference = (%+v, known=%v), want (%+v, true)", geom.Reference, geom.ReferenceKnown, wantRef)
+		}
+	})
+
+	t.Run("knownStates and lookup avoid redundant D-Bus calls", func(t *testing.T) {
+		fake := newFakeDocCaller()
+		fake.nodes[frameID] = &fakeDocNode{
+			role:    "dialog",
+			states:  visShow,
+			extents: ATSPIRect{X: 50, Y: 40, Width: 400, Height: 300},
+		}
+		fake.nodes[btnID] = &fakeDocNode{
+			role:    "button",
+			parent:  frameID,
+			states:  visShow,
+			extents: ATSPIRect{X: 70, Y: 90, Width: 60, Height: 20},
+		}
+		ops := NewGoDocumentOps(fake, nil)
+
+		states := NewATSPIStateSet([]uint32{(1 << ATSPIStateVisible) | (1 << ATSPIStateShowing)})
+		cache := map[ObjectID]struct {
+			snap   Snapshot
+			parent ObjectID
+		}{
+			btnID:   {snap: Snapshot{Role: "button", StatesKnown: true, Visible: true, Showing: true}, parent: frameID},
+			frameID: {snap: Snapshot{Role: "dialog", StatesKnown: true, Visible: true, Showing: true}},
+		}
+		geom, err := ops.CaptureSoundGeometry(context.Background(), btnID, &states, func(id ObjectID) (Snapshot, ObjectID, bool) {
+			entry, ok := cache[id]
+			return entry.snap, entry.parent, ok
+		})
+		if err != nil {
+			t.Fatalf("CaptureSoundGeometry failed: %v", err)
+		}
+		if !geom.ObjectKnown || !geom.ReferenceKnown {
+			t.Fatalf("expected both known, got %+v", geom)
+		}
+		if got := fake.methodCalls(ATSPIAccessibleGetState); got != 0 {
+			t.Fatalf("GetState calls = %d, want 0", got)
+		}
+		if got := fake.methodCalls(ATSPIAccessibleGetRoleName); got != 0 {
+			t.Fatalf("GetRoleName calls = %d, want 0", got)
+		}
+		if got := fake.methodCalls(goDBusPropertiesGetMethod); got != 0 {
+			t.Fatalf("Properties.Get calls = %d, want 0", got)
+		}
+	})
+
+	t.Run("hidden or non-showing object returns ObjectKnown false", func(t *testing.T) {
+		for _, tc := range []struct {
+			name   string
+			states []uint32
+		}{
+			{"neither", nil},
+			{"visible only", visOnly},
+			{"showing only", showOnly},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				fake := newFakeDocCaller()
+				fake.nodes[btnID] = &fakeDocNode{
+					role:    "button",
+					states:  tc.states,
+					extents: ATSPIRect{X: 10, Y: 20, Width: 30, Height: 40},
+				}
+				ops := NewGoDocumentOps(fake, nil)
+				geom, err := ops.CaptureSoundGeometry(context.Background(), btnID, nil, nil)
+				if err != nil {
+					t.Fatalf("CaptureSoundGeometry failed: %v", err)
+				}
+				if geom.ObjectKnown || geom.ReferenceKnown {
+					t.Fatalf("got %+v, want zero geometry", geom)
+				}
+				if got := fake.methodCalls(ATSPIComponentGetExtents); got != 0 {
+					t.Fatalf("GetExtents calls = %d, want 0 for non-visible/non-showing object", got)
+				}
+			})
+		}
+	})
+
+	t.Run("visible object inside non-showing frame", func(t *testing.T) {
+		fake := newFakeDocCaller()
+		fake.nodes[hiddenFrameID] = &fakeDocNode{
+			role:    "window",
+			states:  visOnly,
+			extents: ATSPIRect{X: 0, Y: 0, Width: 800, Height: 600},
+		}
+		fake.nodes[btnInHiddenID] = &fakeDocNode{
+			role:    "button",
+			parent:  hiddenFrameID,
+			states:  visShow,
+			extents: ATSPIRect{X: 12, Y: 34, Width: 56, Height: 22},
+		}
+		ops := NewGoDocumentOps(fake, nil)
+		geom, err := ops.CaptureSoundGeometry(context.Background(), btnInHiddenID, nil, nil)
+		if err != nil {
+			t.Fatalf("CaptureSoundGeometry failed: %v", err)
+		}
+		if !geom.ObjectKnown || geom.ReferenceKnown {
+			t.Fatalf("got %+v, want ObjectKnown=true ReferenceKnown=false", geom)
+		}
+	})
+
+	t.Run("sentinel and zero-size extents rejected", func(t *testing.T) {
+		for _, tc := range []struct {
+			name    string
+			extents ATSPIRect
+		}{
+			{"minInt32 X", ATSPIRect{X: math.MinInt32, Y: 10, Width: 20, Height: 30}},
+			{"minInt32 Y", ATSPIRect{X: 10, Y: math.MinInt32, Width: 20, Height: 30}},
+			{"zero width", ATSPIRect{X: 10, Y: 20, Width: 0, Height: 30}},
+			{"zero height", ATSPIRect{X: 10, Y: 20, Width: 30, Height: 0}},
+			{"negative width", ATSPIRect{X: 10, Y: 20, Width: -5, Height: 30}},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				fake := newFakeDocCaller()
+				fake.nodes[btnID] = &fakeDocNode{
+					role:    "button",
+					states:  visShow,
+					extents: tc.extents,
+				}
+				ops := NewGoDocumentOps(fake, nil)
+				geom, err := ops.CaptureSoundGeometry(context.Background(), btnID, nil, nil)
+				if err != nil {
+					t.Fatalf("CaptureSoundGeometry failed: %v", err)
+				}
+				if geom.ObjectKnown || geom.ReferenceKnown {
+					t.Fatalf("extents %+v should be rejected, got %+v", tc.extents, geom)
+				}
+			})
+		}
+	})
+
+	t.Run("deep parent chain terminates safely", func(t *testing.T) {
+		fake := newFakeDocCaller()
+		const depth = 300
+		for i := 0; i < depth; i++ {
+			id := NewObjectID(bus, fmt.Sprintf("/n%d", i))
+			var parent ObjectID
+			if i+1 < depth {
+				parent = NewObjectID(bus, fmt.Sprintf("/n%d", i+1))
+			}
+			fake.nodes[id] = &fakeDocNode{
+				role:    "panel",
+				parent:  parent,
+				states:  visShow,
+				extents: ATSPIRect{X: 1, Y: 2, Width: 3, Height: 4},
+			}
+		}
+		// Put a frame beyond depth 256; it must not be reached.
+		farFrame := NewObjectID(bus, fmt.Sprintf("/n%d", depth-1))
+		fake.nodes[farFrame].role = "frame"
+
+		ops := NewGoDocumentOps(fake, nil)
+		ops.MaxDepth = 512 // CaptureSoundGeometry must still cap at 256.
+		geom, err := ops.CaptureSoundGeometry(context.Background(), NewObjectID(bus, "/n0"), nil, nil)
+		if err != nil {
+			t.Fatalf("CaptureSoundGeometry failed: %v", err)
+		}
+		if !geom.ObjectKnown || geom.ReferenceKnown {
+			t.Fatalf("got %+v, want ObjectKnown=true ReferenceKnown=false", geom)
+		}
+	})
+
+	t.Run("cyclic parent chain terminates safely", func(t *testing.T) {
+		fake := newFakeDocCaller()
+		aID := NewObjectID(bus, "/cycle/a")
+		bID := NewObjectID(bus, "/cycle/b")
+		fake.nodes[aID] = &fakeDocNode{
+			role:    "panel",
+			parent:  bID,
+			states:  visShow,
+			extents: ATSPIRect{X: 5, Y: 6, Width: 7, Height: 8},
+		}
+		fake.nodes[bID] = &fakeDocNode{
+			role:   "panel",
+			parent: aID,
+			states: visShow,
+		}
+		ops := NewGoDocumentOps(fake, nil)
+		geom, err := ops.CaptureSoundGeometry(context.Background(), aID, nil, nil)
+		if err != nil {
+			t.Fatalf("CaptureSoundGeometry failed: %v", err)
+		}
+		if !geom.ObjectKnown || geom.ReferenceKnown {
+			t.Fatalf("got %+v, want ObjectKnown=true ReferenceKnown=false", geom)
+		}
+	})
+
+	t.Run("canceled context returns error", func(t *testing.T) {
+		fake := newFakeDocCaller()
+		ops := NewGoDocumentOps(fake, nil)
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		if _, err := ops.CaptureSoundGeometry(ctx, btnID, nil, nil); !errors.Is(err, context.Canceled) {
+			t.Fatalf("err = %v, want context.Canceled", err)
+		}
+		if fake.totalCalls() != 0 {
+			t.Fatalf("expected 0 calls on canceled context, got %d", fake.totalCalls())
+		}
+	})
 }

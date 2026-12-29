@@ -750,19 +750,189 @@ func (ops *GoDocumentOps) ActivateDocumentTarget(ctx context.Context, id ObjectI
 	return errors.New("current document object refused activation")
 }
 
-// GetSoundGeometry queries Component.GetExtents(ATSPICoordScreen) on id when
-// enabled is true. When enabled is false it skips all D-Bus calls and returns
-// a zero SoundGeometry immediately.
+// GetSoundGeometry captures object and enclosing top-level window sound
+// geometry on id when enabled is true. When enabled is false it skips all
+// D-Bus calls and returns a zero SoundGeometry immediately.
 func (ops *GoDocumentOps) GetSoundGeometry(ctx context.Context, id ObjectID, enabled bool) (SoundGeometry, error) {
 	if !enabled {
 		return SoundGeometry{}, nil
 	}
+	return ops.CaptureSoundGeometry(ctx, id, nil, nil)
+}
+
+// CaptureSoundGeometry mirrors legacy cthulhu_capture_sound_rect /
+// cthulhu_capture_sound_geometry:
+//   - Gates the object's screen rect on VISIBLE && SHOWING (using knownStates
+//     when provided, else querying Accessible.GetState) and
+//     Component.GetExtents(ATSPICoordScreen) with positive Width/Height and
+//     non-sentinel X/Y (math.MinInt32).
+//   - Walks ancestors via lookup (cached parent) or Accessible.Parent, bounded
+//     to depth 256 and cycle-guarded, until role is "dialog", "frame", or
+//     "window", then captures that ancestor's rect with the same checks into
+//     Reference / ReferenceKnown.
+//   - Never holds any locks across D-Bus I/O and respects ctx.Err().
+func (ops *GoDocumentOps) CaptureSoundGeometry(
+	ctx context.Context,
+	id ObjectID,
+	knownStates *ATSPIStateSet,
+	lookup func(ObjectID) (Snapshot, ObjectID, bool),
+) (SoundGeometry, error) {
 	if ops == nil {
 		return SoundGeometry{}, errors.New("AT-SPI Go document ops is nil")
 	}
 	if !id.Valid() {
 		return SoundGeometry{}, ErrStaleObject
 	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return SoundGeometry{}, err
+	}
+
+	objRect, ok, err := ops.captureSoundRect(ctx, id, knownStates, true)
+	if err != nil {
+		return SoundGeometry{}, err
+	}
+	if !ok {
+		return SoundGeometry{}, nil
+	}
+
+	result := SoundGeometry{
+		Object:      objRect,
+		ObjectKnown: true,
+	}
+
+	maxDepth := ops.maxDepth()
+	if maxDepth > defaultGoDocumentMaxDepth {
+		maxDepth = defaultGoDocumentMaxDepth
+	}
+	seen := make(map[ObjectID]struct{})
+	current := id
+
+	for depth := 0; current.Valid() && depth < maxDepth; depth++ {
+		if err := ctx.Err(); err != nil {
+			return result, err
+		}
+		if _, dup := seen[current]; dup {
+			return result, nil
+		}
+		seen[current] = struct{}{}
+
+		var (
+			snap   Snapshot
+			parent ObjectID
+			cached bool
+		)
+		if lookup != nil {
+			snap, parent, cached = lookup(current)
+		}
+
+		role := ""
+		if cached && snap.Role != "" {
+			role = snap.Role
+		} else {
+			roleValues, roleErr := ops.call(ctx, DBusCall{
+				BusName: current.BusName,
+				Path:    dbus.ObjectPath(current.Path),
+				Method:  ATSPIAccessibleGetRoleName,
+			})
+			if roleErr != nil {
+				if ctx.Err() != nil {
+					return result, ctx.Err()
+				}
+				return result, nil
+			}
+			decodedRole, decErr := decodeGoStringReply(roleValues, "GetRoleName")
+			if decErr != nil {
+				return result, nil
+			}
+			role = sanitizeSnapshotField(decodedRole)
+		}
+
+		if isGoTopLevelWindowRole(role) {
+			var refStates *ATSPIStateSet
+			if current == id && knownStates != nil {
+				refStates = knownStates
+			} else if cached && snap.StatesKnown {
+				if !snap.Visible || !snap.Showing {
+					return result, nil
+				}
+				var synthesized ATSPIStateSet
+				synthesized.words[0] = (uint64(1) << ATSPIStateVisible) | (uint64(1) << ATSPIStateShowing)
+				refStates = &synthesized
+			}
+			refRect, refOK, refErr := ops.captureSoundRect(ctx, current, refStates, false)
+			if refErr != nil {
+				if ctx.Err() != nil {
+					return result, ctx.Err()
+				}
+				return result, nil
+			}
+			if refOK {
+				result.Reference = refRect
+				result.ReferenceKnown = true
+			}
+			return result, nil
+		}
+
+		if cached && parent.Valid() {
+			current = parent
+			continue
+		}
+		if role == "application" {
+			return result, nil
+		}
+		nextParent, parentErr := ops.queryParent(ctx, current)
+		if parentErr != nil {
+			if ctx.Err() != nil {
+				return result, ctx.Err()
+			}
+			return result, nil
+		}
+		current = nextParent
+	}
+	return result, nil
+}
+
+func (ops *GoDocumentOps) captureSoundRect(
+	ctx context.Context,
+	id ObjectID,
+	knownStates *ATSPIStateSet,
+	reportRetired bool,
+) (Rectangle, bool, error) {
+	if err := ctx.Err(); err != nil {
+		return Rectangle{}, false, err
+	}
+
+	var available bool
+	if knownStates != nil {
+		available = knownStates.Has(ATSPIStateVisible) && knownStates.Has(ATSPIStateShowing)
+	} else {
+		stateValues, err := ops.call(ctx, DBusCall{
+			BusName: id.BusName,
+			Path:    dbus.ObjectPath(id.Path),
+			Method:  ATSPIAccessibleGetState,
+		})
+		if err != nil {
+			if ctx.Err() != nil {
+				return Rectangle{}, false, ctx.Err()
+			}
+			if reportRetired && IsDocumentObjectRetired(err, Snapshot{}) {
+				return Rectangle{}, false, wrapDocumentRetired(err, Snapshot{})
+			}
+			return Rectangle{}, false, nil
+		}
+		states, decErr := DecodeStateSetValues(stateValues)
+		if decErr != nil {
+			return Rectangle{}, false, nil
+		}
+		available = states.Has(ATSPIStateVisible) && states.Has(ATSPIStateShowing)
+	}
+	if !available {
+		return Rectangle{}, false, nil
+	}
+
 	values, err := ops.call(ctx, DBusCall{
 		BusName: id.BusName,
 		Path:    dbus.ObjectPath(id.Path),
@@ -770,16 +940,23 @@ func (ops *GoDocumentOps) GetSoundGeometry(ctx context.Context, id ObjectID, ena
 		Args:    []any{ATSPICoordScreen},
 	})
 	if err != nil {
-		return SoundGeometry{}, wrapDocumentRetired(err, Snapshot{})
+		if ctx.Err() != nil {
+			return Rectangle{}, false, ctx.Err()
+		}
+		if reportRetired && IsDocumentObjectRetired(err, Snapshot{}) {
+			return Rectangle{}, false, wrapDocumentRetired(err, Snapshot{})
+		}
+		return Rectangle{}, false, nil
 	}
 	rect, err := DecodeExtentsValues(values)
 	if err != nil {
-		return SoundGeometry{}, err
+		return Rectangle{}, false, nil
 	}
-	return SoundGeometry{
-		Object:      rect.Rectangle(),
-		ObjectKnown: rect.Valid(),
-	}, nil
+	out := rect.Rectangle()
+	if !out.Valid() {
+		return Rectangle{}, false, nil
+	}
+	return out, true, nil
 }
 
 // CheckBranchOrder delegates branch-order verification to

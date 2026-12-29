@@ -42,44 +42,9 @@ func (f *versionFakeCaller) Call(ctx context.Context, call DBusCall) ([]any, err
 	return f.fn(ctx, call)
 }
 
-func TestVersionParseATSPIVersionTriple(t *testing.T) {
-	tests := []struct {
-		name   string
-		raw    string
-		want   string
-		wantOK bool
-	}{
-		{name: "standard", raw: "2.62.0", want: "2.62.0", wantOK: true},
-		{name: "trimmed", raw: "  2.54.3\n", want: "2.54.3", wantOK: true},
-		{name: "leading zeros", raw: "02.04.00", want: "2.4.0", wantOK: true},
-		{name: "empty", raw: "", wantOK: false},
-		{name: "two components", raw: "2.1", wantOK: false},
-		{name: "four components", raw: "2.62.0.1", wantOK: false},
-		{name: "fallback banner", raw: "go-atspi/2.0", wantOK: false},
-		{name: "prerelease suffix", raw: "2.62.0-rc1", wantOK: false},
-		{name: "non numeric", raw: "2.x.0", wantOK: false},
-		{name: "negative component", raw: "2.-1.0", wantOK: false},
-		{name: "plus sign", raw: "+2.62.0", wantOK: false},
-		{name: "empty component", raw: "2..0", wantOK: false},
-	}
-
-	for _, tc := range tests {
-		t.Run(tc.name, func(t *testing.T) {
-			got, ok := parseATSPIVersionTriple(tc.raw)
-			if ok != tc.wantOK || got != tc.want {
-				t.Fatalf("parseATSPIVersionTriple(%q) = (%q, %v), want (%q, %v)", tc.raw, got, ok, tc.want, tc.wantOK)
-			}
-		})
-	}
-}
-
-func TestVersionDefaultFallbackIsNumericTriple(t *testing.T) {
-	got, ok := parseATSPIVersionTriple(defaultPureGoATSPIVersion)
-	if !ok || got != "2.62.0" {
-		t.Fatalf("defaultPureGoATSPIVersion = %q parsed as (%q, %v), want (\"2.62.0\", true)", defaultPureGoATSPIVersion, got, ok)
-	}
-	if baseline := pureGoBaselineVersion(); baseline != defaultPureGoATSPIVersion {
-		t.Fatalf("pureGoBaselineVersion() = %q, want %q", baseline, defaultPureGoATSPIVersion)
+func TestVersionDefaultFallback(t *testing.T) {
+	if baseline := pureGoBaselineVersion(); baseline != GoBackendVersionFallback {
+		t.Fatalf("pureGoBaselineVersion() = %q, want %q", baseline, GoBackendVersionFallback)
 	}
 }
 
@@ -123,11 +88,8 @@ func TestVersionEmptyBusAddressZeroDBusActivation(t *testing.T) {
 	t.Setenv("DBUS_SESSION_BUS_ADDRESS", "unix:path="+sockPath)
 
 	got := Version()
-	if got != defaultPureGoATSPIVersion {
-		t.Fatalf("Version() = %q, want %q", got, defaultPureGoATSPIVersion)
-	}
-	if _, ok := parseATSPIVersionTriple(got); !ok {
-		t.Fatalf("Version() = %q is not a valid numeric triple", got)
+	if got != GoBackendVersionFallback {
+		t.Fatalf("Version() = %q, want %q", got, GoBackendVersionFallback)
 	}
 	if count := accepted.Load(); count != 0 {
 		t.Fatalf("expected 0 session D-Bus connection attempts when AT_SPI_BUS_ADDRESS is empty, got %d", count)
@@ -141,8 +103,8 @@ func TestVersionDetectPureGoATSPIVersionDialBehavior(t *testing.T) {
 			t.Fatal("dial must not be called when AT_SPI_BUS_ADDRESS is empty")
 			return nil, nil
 		})
-		if got != defaultPureGoATSPIVersion {
-			t.Fatalf("detectPureGoATSPIVersionWithDial() = %q, want %q", got, defaultPureGoATSPIVersion)
+		if got != GoBackendVersionFallback {
+			t.Fatalf("detectPureGoATSPIVersionWithDial() = %q, want %q", got, GoBackendVersionFallback)
 		}
 	})
 
@@ -152,8 +114,8 @@ func TestVersionDetectPureGoATSPIVersionDialBehavior(t *testing.T) {
 			t.Fatal("dial must not be called when AT_SPI_BUS_ADDRESS is whitespace")
 			return nil, nil
 		})
-		if got != defaultPureGoATSPIVersion {
-			t.Fatalf("detectPureGoATSPIVersionWithDial() = %q, want %q", got, defaultPureGoATSPIVersion)
+		if got != GoBackendVersionFallback {
+			t.Fatalf("detectPureGoATSPIVersionWithDial() = %q, want %q", got, GoBackendVersionFallback)
 		}
 	})
 
@@ -177,14 +139,14 @@ func TestVersionDetectPureGoATSPIVersionDialBehavior(t *testing.T) {
 		if !sawDeadline {
 			t.Fatal("expected bounded context deadline when dialing AT_SPI_BUS_ADDRESS")
 		}
-		if got != defaultPureGoATSPIVersion {
-			t.Fatalf("detectPureGoATSPIVersionWithDial() = %q, want %q", got, defaultPureGoATSPIVersion)
+		if got != GoBackendVersionFallback {
+			t.Fatalf("detectPureGoATSPIVersionWithDial() = %q, want %q", got, GoBackendVersionFallback)
 		}
 	})
 }
 
 func TestVersionQueryRegistryVersion(t *testing.T) {
-	t.Run("variant triple and bounded timeout", func(t *testing.T) {
+	t.Run("variant uint32 lowercase version and bounded timeout", func(t *testing.T) {
 		var sawDeadline bool
 		caller := &versionFakeCaller{
 			fn: func(ctx context.Context, call DBusCall) ([]any, error) {
@@ -196,41 +158,63 @@ func TestVersionQueryRegistryVersion(t *testing.T) {
 				if call.BusName != ATSPIRegistryBusName || string(call.Path) != ATSPIRegistryPath || call.Method != dbusPropertiesGetMethod {
 					t.Fatalf("unexpected call target: %+v", call)
 				}
-				if len(call.Args) != 2 || call.Args[0] != ATSPIRegistryIface || call.Args[1] != "Version" {
+				if len(call.Args) != 2 || call.Args[0] != ATSPIRegistryIface || call.Args[1] != "version" {
 					t.Fatalf("unexpected call args: %+v", call.Args)
 				}
-				return []any{dbus.MakeVariant("2.58.1")}, nil
+				return []any{dbus.MakeVariant(uint32(2))}, nil
 			},
 		}
 		got, ok := queryRegistryVersion(context.Background(), caller)
-		if !ok || got != "2.58.1" {
-			t.Fatalf("queryRegistryVersion() = (%q, %v), want (\"2.58.1\", true)", got, ok)
+		if !ok || got != "go-atspi/2.0" {
+			t.Fatalf("queryRegistryVersion() = (%q, %v), want (\"go-atspi/2.0\", true)", got, ok)
 		}
 		if !sawDeadline {
 			t.Fatal("expected deadline within atspiVersionQueryTimeout")
 		}
 	})
 
-	t.Run("plain string triple", func(t *testing.T) {
+	t.Run("plain uint32 higher protocol version", func(t *testing.T) {
 		caller := &versionFakeCaller{
 			fn: func(context.Context, DBusCall) ([]any, error) {
-				return []any{"2.60.4"}, nil
+				return []any{uint32(3)}, nil
 			},
 		}
 		got, ok := queryRegistryVersion(context.Background(), caller)
-		if !ok || got != "2.60.4" {
-			t.Fatalf("queryRegistryVersion() = (%q, %v), want (\"2.60.4\", true)", got, ok)
+		if !ok || got != "go-atspi/3.0" {
+			t.Fatalf("queryRegistryVersion() = (%q, %v), want (\"go-atspi/3.0\", true)", got, ok)
 		}
 	})
 
-	t.Run("rejects protocol pair", func(t *testing.T) {
+	t.Run("rejects zero uint32", func(t *testing.T) {
 		caller := &versionFakeCaller{
 			fn: func(context.Context, DBusCall) ([]any, error) {
-				return []any{dbus.MakeVariant("2.1")}, nil
+				return []any{dbus.MakeVariant(uint32(0))}, nil
 			},
 		}
 		if got, ok := queryRegistryVersion(context.Background(), caller); ok || got != "" {
-			t.Fatalf("queryRegistryVersion() = (%q, %v), want (\"\", false)", got, ok)
+			t.Fatalf("queryRegistryVersion(0) = (%q, %v), want (\"\", false)", got, ok)
+		}
+	})
+
+	t.Run("rejects string triple", func(t *testing.T) {
+		caller := &versionFakeCaller{
+			fn: func(context.Context, DBusCall) ([]any, error) {
+				return []any{dbus.MakeVariant("2.62.0")}, nil
+			},
+		}
+		if got, ok := queryRegistryVersion(context.Background(), caller); ok || got != "" {
+			t.Fatalf("queryRegistryVersion(string) = (%q, %v), want (\"\", false)", got, ok)
+		}
+	})
+
+	t.Run("rejects signed integer", func(t *testing.T) {
+		caller := &versionFakeCaller{
+			fn: func(context.Context, DBusCall) ([]any, error) {
+				return []any{dbus.MakeVariant(int32(2))}, nil
+			},
+		}
+		if got, ok := queryRegistryVersion(context.Background(), caller); ok || got != "" {
+			t.Fatalf("queryRegistryVersion(int32) = (%q, %v), want (\"\", false)", got, ok)
 		}
 	})
 
@@ -239,34 +223,12 @@ func TestVersionQueryRegistryVersion(t *testing.T) {
 			fn: func(context.Context, DBusCall) ([]any, error) {
 				return nil, dbus.Error{
 					Name: "org.freedesktop.DBus.Error.UnknownMethod",
-					Body: []any{"No such property 'Version'"},
+					Body: []any{"No such property 'version'"},
 				}
 			},
 		}
 		if got, ok := queryRegistryVersion(context.Background(), caller); ok || got != "" {
 			t.Fatalf("queryRegistryVersion(UnknownMethod) = (%q, %v), want (\"\", false)", got, ok)
-		}
-	})
-
-	t.Run("rejects uint32 interface spec version", func(t *testing.T) {
-		caller := &versionFakeCaller{
-			fn: func(context.Context, DBusCall) ([]any, error) {
-				return []any{dbus.MakeVariant(uint32(2))}, nil
-			},
-		}
-		if got, ok := queryRegistryVersion(context.Background(), caller); ok || got != "" {
-			t.Fatalf("queryRegistryVersion(uint32) = (%q, %v), want (\"\", false)", got, ok)
-		}
-	})
-
-	t.Run("rejects non-string value", func(t *testing.T) {
-		caller := &versionFakeCaller{
-			fn: func(context.Context, DBusCall) ([]any, error) {
-				return []any{dbus.MakeVariant(int32(262))}, nil
-			},
-		}
-		if got, ok := queryRegistryVersion(context.Background(), caller); ok || got != "" {
-			t.Fatalf("queryRegistryVersion() = (%q, %v), want (\"\", false)", got, ok)
 		}
 	})
 
@@ -282,7 +244,7 @@ func TestVersionQueryRegistryVersion(t *testing.T) {
 
 		arityCaller := &versionFakeCaller{
 			fn: func(context.Context, DBusCall) ([]any, error) {
-				return []any{"2.62.0", "extra"}, nil
+				return []any{uint32(2), "extra"}, nil
 			},
 		}
 		if got, ok := queryRegistryVersion(context.Background(), arityCaller); ok || got != "" {
@@ -315,7 +277,7 @@ func TestVersionStableAcrossCalls(t *testing.T) {
 	if first != second {
 		t.Fatalf("Version() changed across calls: %q vs %q", first, second)
 	}
-	if _, ok := parseATSPIVersionTriple(first); !ok {
-		t.Fatalf("Version() = %q is not a valid numeric triple", first)
+	if first == "" {
+		t.Fatal("Version() must not be empty")
 	}
 }

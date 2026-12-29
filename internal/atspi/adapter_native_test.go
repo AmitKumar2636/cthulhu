@@ -264,6 +264,9 @@ func TestNativeGUITableMultiselectionFocus(t *testing.T) {
 		case <-ctx.Done():
 			t.Fatal("multiselection table focus event was not received")
 		case event := <-adapter.Events():
+			if event.Type == FocusedStateEvent && event.Detail1 == 0 {
+				continue
+			}
 			if (event.Type != FocusEvent && event.Type != FocusedStateEvent) || event.Source.BusName != window.ID().BusName {
 				continue
 			}

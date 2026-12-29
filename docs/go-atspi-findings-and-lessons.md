@@ -73,6 +73,9 @@ Run through this checklist before committing any significant wave on `go-atspi-b
 | Unbacked `"6/6"` shorthand | Narrow smoke check summary was written in a way that read like full desktop parity | Use 3-bucket reporting with exact commands, build tags, test names, and timings | `AGENTS.md` 3-bucket rule |
 | `!atspi_purego` gated tests | `go test -tags atspi_purego` silently reported `[no tests to run]` for gated legacy tests | Track exact count of `//go:build !atspi_purego` test files on every preflight run | `tests/check_purego_gates.sh` |
 | Author headers on `*_go.go` files | Newly added AI/OpenCode-authored files risked carrying copied upstream author headers (`Storm Dragon` / `Angus Kola`) | Audit author headers on newly added `internal/atspi/*_go.go` files before commit | `tests/check_purego_gates.sh` (non-fatal warning) |
+| Unbound worker RPC contexts | `recoverGoForeground` & `enrichEvent` lacked `a.secureCtx` binding, allowing in-flight worker RPCs to survive secure-input transitions | Derive all background worker RPC contexts via `secureDerivedContext` so `SetSecureInputActive(true)` cancels them immediately | `internal/atspi/lifecycle_go_test.go` (`TestGoAdapterSecureInputCancelsInFlightWorkers`) |
+| Cache-hit enrichment drift | `enrichEvent` cache-hit fast path returned before `enrichGoSoundGeometry` on `AccessibleNameEvent` | Verify cache-hit enrichment parity, not only cache-miss paths | `internal/atspi/lifecycle_go_test.go` (`TestGoAdapterEnrichSoundGeometry` step 3) |
+| Blur `SoundGeometry` & `"Version"` casing | Red-Team catch: `enrichGoSoundGeometry` ran on blur and `GoAdapter.ProtocolVersion` still queried uppercase `"Version"` | Gate `SoundGeometry` off blur / already-known geometry and reuse `queryRegistryVersion` (lowercase `uint32` `"version"`) | `internal/atspi/lifecycle_go_test.go`, `internal/atspi/version_go_test.go` |
 
 ---
 
@@ -260,3 +263,22 @@ Run environment: private `Xvfb` + `dbus-run-session` + `at-spi-bus-launcher --la
 - 49 `internal/atspi/*_test.go` files still gated behind `//go:build !atspi_purego`.
 - Author-header attribution audit for AI/OpenCode-authored files.
 - Upstream `testing` sync (`35` commits beyond `ce3e4c7a`).
+
+### 6.4 Wave 3 Results
+
+#### Verified
+- `go test -tags atspi_purego -race -count=1 ./internal/atspi` → **PASS** (`3.53s`)
+- `go test -tags atspi_purego -count=1 ./...` → **PASS** (all packages)
+- `go build -tags atspi_purego -o /dev/null ./cmd/cthulhu` → **PASS**
+- `bash tests/check_purego_gates.sh` → **PASS** (`0` `CgoFiles`, `0` stray `*.test`, `gated_tests=50` — `+1` from gating legacy `version_test.go`'s `libatspi` numeric-triple test; pure-Go contract tested by `version_go_test.go`)
+- Live private-`Xvfb` (`-tags atspi_purego`): **9/11 PASS**: `TestNativeFlatReview` (`0.05s`), `TestNativeTerminalFlatReview` (`0.02s`), `TestNativeGUIListTableSpeech` (`0.07s`), `TestNativeFirefoxBaseline` (`0.98s`), `TestNativeGUITablePresentation` (`0.05s`), `TestNativeGUITableScreenLockRecovery` (`0.15s`), `TestNativeGUIListTableFocus` (`0.05s`), `TestNativeGUITableMultiselectionFocus` default (`0.03s`) & `list_role` (`0.03s`).
+
+#### Failing (advanced from line 506 / 15s timeout → line 526 / 0.12s)
+- `TestNativeTreeCaptureDefunctAndShutdownInvalidation` (`container=list` & `container=box`): now passes `waitForSoundGeometry`, `waitForWindowName`, and `ErrStaleText` invalidation, failing at `adapter_native_test.go:526` because `CaptureDesktop` recapture returns a new `*AccessibleTree` / invalidates `textRef` instead of reusing the owned tree instance (`treeAfterRemoval != tree`).
+
+#### Not tested / gated / unwired
+- `50` `internal/atspi/*_test.go` files still gated behind `//go:build !atspi_purego`
+- `upstream/testing` (`b23c7565`) not yet merged
+- Full `replacesForegroundWindow` + wiring `Classify` in `NewGoAdapter`
+- Remaining event subsystems (chat/notifications, live regions, window title watcher, `PopupFor`, `captureTextAttributes`, `DocumentPage`/selected tabs, 19 provider quirks)
+- Author-header attribution audit on older `*_go.go` files

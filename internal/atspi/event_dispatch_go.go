@@ -219,6 +219,10 @@ func (d *GoEventDispatcher) isSecureActive() bool {
 // deferred selection ordering, and performs non-blocking delivery to Events().
 // No locks are held while invoking Now, Invalidate, Enrich, or Filter.
 func (d *GoEventDispatcher) Dispatch(raw ATSPIEvent, epoch uint64) (enqueued bool, repairs []Repair, err error) {
+	return d.dispatchDecoded(raw, epoch, true)
+}
+
+func (d *GoEventDispatcher) dispatchDecoded(raw ATSPIEvent, epoch uint64, runInvalidate bool) (enqueued bool, repairs []Repair, err error) {
 	if epoch != d.secureEpoch.Load() || d.isSecureActive() {
 		return false, nil, nil
 	}
@@ -241,7 +245,7 @@ func (d *GoEventDispatcher) Dispatch(raw ATSPIEvent, epoch uint64) (enqueued boo
 		event.Foreground = foreground()
 	}
 
-	if invalidate != nil {
+	if runInvalidate && invalidate != nil {
 		repairs = invalidate(raw)
 	}
 	if epoch != d.secureEpoch.Load() || d.isSecureActive() {

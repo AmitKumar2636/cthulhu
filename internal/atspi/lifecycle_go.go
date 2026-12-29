@@ -94,6 +94,11 @@ type goQueuedSignal struct {
 	epoch  uint64
 }
 
+type goEnrichItem struct {
+	raw   ATSPIEvent
+	epoch uint64
+}
+
 type goAdapterRun struct {
 	ctx    context.Context
 	cancel context.CancelFunc
@@ -120,13 +125,17 @@ type goAdapterRun struct {
 	refs            *GoReferenceTable
 
 	signalQueue   chan goQueuedSignal
+	enrichQueue   chan goEnrichItem
 	requests      chan goCaptureRequest
 	recoverUnlock chan struct{}
 	wg            sync.WaitGroup
-	readerDone  chan struct{}
-	ownerDone   chan struct{}
-	fgDone      chan struct{}
-	titleDone   chan struct{}
+	readerDone    chan struct{}
+	ownerDone     chan struct{}
+	enrichDone    chan struct{}
+	captureDone   chan struct{}
+	recoveryDone  chan struct{}
+	fgDone        chan struct{}
+	titleDone     chan struct{}
 }
 
 // GoAdapter implements Backend using the pure-Go D-Bus provider, registry,
@@ -569,7 +578,8 @@ func mergeEnrichedSnapshot(dst *Snapshot, src Snapshot, eventType string, detail
 	if !dst.Editable && src.Editable {
 		dst.Editable = true
 	}
-	if !dst.SoundGeometry.ObjectKnown && src.SoundGeometry.ObjectKnown {
+	if !(dst.SoundGeometry.ObjectKnown || dst.SoundGeometry.ReferenceKnown) &&
+		(src.SoundGeometry.ObjectKnown || src.SoundGeometry.ReferenceKnown) {
 		dst.SoundGeometry = src.SoundGeometry
 	}
 	if len(dst.BrailleContext) == 0 && len(src.BrailleContext) > 0 {
@@ -699,6 +709,13 @@ func (a *GoAdapter) enrichEvent(raw ATSPIEvent, ev *Event) {
 			}
 			a.populateGoEventWindowDescription(nil, nil, ev, false)
 			a.maybeBindForegroundWindow(ev)
+			if canFetchLive && a.captureSound.Load() && eventType == AccessibleNameEvent && !ev.Source.Defunct &&
+				!(ev.Source.SoundGeometry.ObjectKnown && ev.Source.SoundGeometry.ReferenceKnown) {
+				if enrichCtx, cancel, err := a.secureDerivedContext(run.ctx, defaultGoEnrichTimeout); err == nil {
+					a.enrichGoSoundGeometry(enrichCtx, run, id, ev)
+					cancel()
+				}
+			}
 			if cached.Role != "" {
 				return
 			}
@@ -709,11 +726,11 @@ func (a *GoAdapter) enrichEvent(raw ATSPIEvent, ev *Event) {
 		return
 	}
 
-	enrichCtx, cancel := context.WithTimeout(run.ctx, defaultGoEnrichTimeout)
-	defer cancel()
-	if a.isSecureInputActive() {
+	enrichCtx, cancel, err := a.secureDerivedContext(run.ctx, defaultGoEnrichTimeout)
+	if err != nil {
 		return
 	}
+	defer cancel()
 	if eventType == CaretEvent {
 		if hasCachedSnapshot {
 			mergeEnrichedSnapshot(&ev.Source, cachedSnapshot, eventType, ev.Detail1)
@@ -807,6 +824,7 @@ func (a *GoAdapter) enrichEvent(raw ATSPIEvent, ev *Event) {
 			if needsGoBrailleLineEnrich(eventType, ev.Detail1, ev.Source) {
 				a.enrichGoBrailleLine(enrichCtx, run, childID, ev, -1)
 			}
+			a.enrichGoSoundGeometry(enrichCtx, run, childID, ev)
 			if eventType == FocusEvent || (eventType == FocusedStateEvent && ev.Detail1 != 0) || (eventType == WindowActivatedEvent && ev.Source.Focused) {
 				a.retainFocusObject(ev.Source.ID())
 			}
@@ -839,6 +857,7 @@ func (a *GoAdapter) enrichEvent(raw ATSPIEvent, ev *Event) {
 	if needsGoBrailleLineEnrich(eventType, ev.Detail1, ev.Source) {
 		a.enrichGoBrailleLine(enrichCtx, run, id, ev, -1)
 	}
+	a.enrichGoSoundGeometry(enrichCtx, run, id, ev)
 	if eventType == FocusEvent || (eventType == FocusedStateEvent && ev.Detail1 != 0) || (eventType == WindowActivatedEvent && ev.Source.Focused) {
 		a.retainFocusObject(ev.Source.ID())
 	}
@@ -996,6 +1015,28 @@ func needsGoBrailleLineEnrich(eventType string, detail1 int, snap Snapshot) bool
 		return true
 	default:
 		return false
+	}
+}
+
+func (a *GoAdapter) enrichGoSoundGeometry(ctx context.Context, run *goAdapterRun, id ObjectID, ev *Event) {
+	if a == nil || ev == nil || run == nil || run.documentOps == nil || ctx == nil {
+		return
+	}
+	if !a.captureSound.Load() || ev.Source.Defunct || a.isSecureInputActive() || ctx.Err() != nil {
+		return
+	}
+	if ev.Type == FocusedStateEvent && ev.Detail1 == 0 {
+		return
+	}
+	if ev.Source.SoundGeometry.ObjectKnown && ev.Source.SoundGeometry.ReferenceKnown {
+		return
+	}
+	geom, err := run.documentOps.CaptureSoundGeometry(ctx, id, nil, a.lookupCachedSnapshotWithParentStopAtRegistry)
+	if err != nil || a.isSecureInputActive() {
+		return
+	}
+	if geom.ObjectKnown || geom.ReferenceKnown {
+		ev.Source.SoundGeometry = geom
 	}
 }
 
@@ -1688,10 +1729,14 @@ func (a *GoAdapter) Start(ctx context.Context) error {
 		selectedTabs:    NewGoSelectedBrowserTabs(),
 		refs:            NewGoReferenceTable(),
 		signalQueue:     make(chan goQueuedSignal, a.cfg.SignalBuffer),
+		enrichQueue:     make(chan goEnrichItem, a.cfg.SignalBuffer),
 		requests:        make(chan goCaptureRequest, 4),
 		recoverUnlock:   make(chan struct{}, 1),
 		readerDone:      make(chan struct{}),
 		ownerDone:       make(chan struct{}),
+		enrichDone:      make(chan struct{}),
+		captureDone:     make(chan struct{}),
+		recoveryDone:    make(chan struct{}),
 	}
 
 	a.seedForegroundMonitor(ctx)
@@ -1706,6 +1751,9 @@ func (a *GoAdapter) Start(ctx context.Context) error {
 
 	go a.runSignalReader(run)
 	go a.runOwner(run)
+	go a.runEnrichWorker(run)
+	go a.runCaptureWorker(run)
+	go a.runRecoveryWorker(run)
 	a.startForegroundMonitor(run)
 	return nil
 }
@@ -1756,7 +1804,8 @@ func (a *GoAdapter) Stop(ctx context.Context) error {
 
 	var errs []error
 	timedOut := false
-	for _, done := range []chan struct{}{run.readerDone, run.ownerDone, run.fgDone, run.titleDone} {
+	doneChans := []chan struct{}{run.readerDone, run.ownerDone, run.enrichDone, run.captureDone, run.recoveryDone, run.fgDone, run.titleDone}
+	for _, done := range doneChans {
 		if done == nil || timedOut {
 			continue
 		}
@@ -1783,7 +1832,7 @@ func (a *GoAdapter) Stop(ctx context.Context) error {
 	// If shutdown hit ctx.Done() before the goroutines exited, give them one
 	// more quick check after closing transports in case a close unblocked them.
 	if timedOut {
-		for _, done := range []chan struct{}{run.readerDone, run.ownerDone, run.fgDone, run.titleDone} {
+		for _, done := range doneChans {
 			if done == nil {
 				continue
 			}
@@ -1836,9 +1885,20 @@ func (a *GoAdapter) runSignalReader(run *goAdapterRun) {
 	}
 }
 
+func (a *GoAdapter) secureDerivedContext(parent context.Context, timeout time.Duration) (context.Context, context.CancelFunc, error) {
+	secCtx, cancelSec, err := a.secureRequestContext(parent)
+	if err != nil {
+		return nil, cancelSec, err
+	}
+	derivedCtx, cancelTimeout := context.WithTimeout(secCtx, timeout)
+	return derivedCtx, func() {
+		cancelTimeout()
+		cancelSec()
+	}, nil
+}
+
 func (a *GoAdapter) runOwner(run *goAdapterRun) {
 	defer close(run.ownerDone)
-	defer a.failPendingRequests(run, ErrGoAdapterStopped)
 
 	var idleTimer *time.Timer
 	var idleCh <-chan time.Time
@@ -1848,7 +1908,7 @@ func (a *GoAdapter) runOwner(run *goAdapterRun) {
 		}
 	}()
 	armIdle := func() {
-		if a.cfg.FlushIdle == nil && (a.cfg.HandleSignal != nil || a.dispatcher == nil) {
+		if a.cfg.FlushIdle == nil {
 			return
 		}
 		if idleTimer == nil {
@@ -1869,21 +1929,85 @@ func (a *GoAdapter) runOwner(run *goAdapterRun) {
 		select {
 		case <-run.ctx.Done():
 			return
-		case req := <-run.requests:
-			a.handleCaptureRequest(run, req)
-			armIdle()
-		case <-run.recoverUnlock:
-			a.recoverGoForeground(run)
-			armIdle()
 		case item := <-run.signalQueue:
 			a.handleSignalOnOwner(run, item)
 			armIdle()
 		case <-idleCh:
 			if a.cfg.FlushIdle != nil {
 				a.cfg.FlushIdle()
-			} else if a.dispatcher != nil {
+			}
+		}
+	}
+}
+
+func (a *GoAdapter) runEnrichWorker(run *goAdapterRun) {
+	defer close(run.enrichDone)
+
+	var idleTimer *time.Timer
+	var idleCh <-chan time.Time
+	defer func() {
+		if idleTimer != nil {
+			idleTimer.Stop()
+		}
+	}()
+	armIdle := func() {
+		if a.cfg.FlushIdle != nil || a.cfg.HandleSignal != nil || a.dispatcher == nil {
+			return
+		}
+		if idleTimer == nil {
+			idleTimer = time.NewTimer(defaultGoIdleFlushInterval)
+			idleCh = idleTimer.C
+			return
+		}
+		if !idleTimer.Stop() {
+			select {
+			case <-idleTimer.C:
+			default:
+			}
+		}
+		idleTimer.Reset(defaultGoIdleFlushInterval)
+	}
+
+	for {
+		select {
+		case <-run.ctx.Done():
+			return
+		case item := <-run.enrichQueue:
+			if a.dispatcher != nil && !a.isSecureInputActive() && item.epoch == a.dispatcher.SecureEpoch() {
+				_, _, _ = a.dispatcher.dispatchDecoded(item.raw, item.epoch, false)
+			}
+			armIdle()
+		case <-idleCh:
+			if a.dispatcher != nil {
 				a.dispatcher.FlushPendingSelection()
 			}
+		}
+	}
+}
+
+func (a *GoAdapter) runCaptureWorker(run *goAdapterRun) {
+	defer close(run.captureDone)
+	defer a.failPendingRequests(run, ErrGoAdapterStopped)
+
+	for {
+		select {
+		case <-run.ctx.Done():
+			return
+		case req := <-run.requests:
+			a.handleCaptureRequest(run, req)
+		}
+	}
+}
+
+func (a *GoAdapter) runRecoveryWorker(run *goAdapterRun) {
+	defer close(run.recoveryDone)
+
+	for {
+		select {
+		case <-run.ctx.Done():
+			return
+		case <-run.recoverUnlock:
+			a.recoverGoForeground(run)
 		}
 	}
 }
@@ -1942,7 +2066,19 @@ func (a *GoAdapter) handleSignalOnOwner(run *goAdapterRun, item goQueuedSignal) 
 		return
 	}
 	if a.dispatcher != nil {
-		_, _, _ = a.dispatcher.DispatchSignal(sig, item.epoch)
+		if item.epoch != a.dispatcher.SecureEpoch() {
+			return
+		}
+		raw, err := DecodeEventSignal(sig)
+		if err != nil {
+			return
+		}
+		a.invalidateFromEvent(raw)
+		select {
+		case run.enrichQueue <- goEnrichItem{raw: raw, epoch: item.epoch}:
+		default:
+			a.overflow.Add(1)
+		}
 	}
 }
 
@@ -1958,7 +2094,10 @@ func (a *GoAdapter) recoverGoForeground(run *goAdapterRun) {
 		return
 	}
 	secureEpoch := a.dispatcher.SecureEpoch()
-	ctx, cancel := context.WithTimeout(run.ctx, a.captureTimeout())
+	ctx, cancel, err := a.secureDerivedContext(run.ctx, a.captureTimeout())
+	if err != nil {
+		return
+	}
 	defer cancel()
 
 	desktopVals, _, err := run.registry.CallProvider(ctx, ATSPIRegistryBusName, DBusCall{
@@ -2135,17 +2274,7 @@ func (a *GoAdapter) findGoFocusedDescendant(ctx context.Context, run *goAdapterR
 }
 
 func (a *GoAdapter) drainSignalsSlice(run *goAdapterRun, ctx context.Context) bool {
-	for {
-		if ctx.Err() != nil {
-			return false
-		}
-		select {
-		case item := <-run.signalQueue:
-			a.handleSignalOnOwner(run, item)
-		default:
-			return true
-		}
-	}
+	return ctx.Err() == nil
 }
 
 func (a *GoAdapter) prepareBusCache(ctx context.Context, run *goAdapterRun, busName string) {
@@ -2398,6 +2527,16 @@ func (a *GoAdapter) handleCaptureRequest(run *goAdapterRun, req goCaptureRequest
 	req.result <- goCaptureResult{tree: tree}
 }
 
+func (a *GoAdapter) isSecureInputActiveSynced() bool {
+	if a == nil {
+		return false
+	}
+	a.secureMu.Lock()
+	active := a.secure.Load()
+	a.secureMu.Unlock()
+	return active
+}
+
 func (a *GoAdapter) submitCapture(ctx context.Context, kind goCaptureKind, root ObjectID, reviewBus, captureName string) (*AccessibleTree, error) {
 	if a == nil {
 		return nil, fmt.Errorf("capture AT-SPI %s: adapter is nil", captureName)
@@ -2430,7 +2569,7 @@ func (a *GoAdapter) submitCapture(ctx context.Context, kind goCaptureKind, root 
 	case <-run.ctx.Done():
 		return nil, fmt.Errorf("capture AT-SPI %s: %w", captureName, ErrGoAdapterStopped)
 	case <-reqCtx.Done():
-		if a.isSecureInputActive() {
+		if a.isSecureInputActiveSynced() {
 			return nil, ErrSecureInputActive
 		}
 		if err := ctx.Err(); err != nil {
@@ -2440,14 +2579,14 @@ func (a *GoAdapter) submitCapture(ctx context.Context, kind goCaptureKind, root 
 	}
 	select {
 	case res := <-req.result:
-		if a.isSecureInputActive() {
+		if a.isSecureInputActiveSynced() {
 			return nil, ErrSecureInputActive
 		}
 		return res.tree, res.err
 	case <-run.ctx.Done():
 		return nil, fmt.Errorf("capture AT-SPI %s: %w", captureName, ErrGoAdapterStopped)
 	case <-reqCtx.Done():
-		if a.isSecureInputActive() {
+		if a.isSecureInputActiveSynced() {
 			return nil, ErrSecureInputActive
 		}
 		if err := ctx.Err(); err != nil {
@@ -2524,7 +2663,8 @@ func (a *GoAdapter) CaptureDocumentText(ctx context.Context, focus ObjectID) (*A
 	return a.submitCapture(ctx, goCaptureDocumentText, focus, "", "document text")
 }
 
-// ProtocolVersion queries the AT-SPI registry's Version property when exposed,
+// ProtocolVersion queries the AT-SPI registry's lowercase uint32 "version"
+// property (matching version_go.go) and formats "go-atspi/<v>.0" when non-zero,
 // otherwise returning GoBackendVersionFallback.
 func (a *GoAdapter) ProtocolVersion(ctx context.Context) string {
 	if a == nil {
@@ -2542,25 +2682,10 @@ func (a *GoAdapter) ProtocolVersion(ctx context.Context) string {
 	}
 	callCtx, cancel := context.WithTimeout(ctx, a.captureTimeout())
 	defer cancel()
-	values, err := run.transport.Shared.Call(callCtx, DBusCall{
-		BusName: ATSPIRegistryBusName,
-		Path:    dbus.ObjectPath(ATSPIRegistryPath),
-		Method:  dbusPropertiesGetMethod,
-		Args:    []any{ATSPIRegistryIface, "Version"},
-	})
-	if err != nil || len(values) != 1 {
-		return GoBackendVersionFallback
+	if version, ok := queryRegistryVersion(callCtx, run.transport.Shared); ok {
+		return version
 	}
-	raw := unwrapVariant(values[0])
-	version, ok := raw.(string)
-	if !ok {
-		return GoBackendVersionFallback
-	}
-	version = strings.TrimSpace(version)
-	if version == "" {
-		return GoBackendVersionFallback
-	}
-	return version
+	return GoBackendVersionFallback
 }
 
 // Tree returns the most recently installed desktop/review AccessibleTree.
@@ -2605,11 +2730,22 @@ func (a *GoAdapter) ResetSecureState() {
 		a.treeInvalidations.Add(1)
 	}
 	if run != nil {
+		drainEnrichQueue(run.enrichQueue)
 		run.docSlots.Reset()
 		run.refs.Clear()
 		run.selectedTabs.Clear()
 	}
 	if a.cfg.OnReset != nil {
 		a.cfg.OnReset()
+	}
+}
+
+func drainEnrichQueue(queue chan goEnrichItem) {
+	for {
+		select {
+		case <-queue:
+		default:
+			return
+		}
 	}
 }

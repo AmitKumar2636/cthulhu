@@ -23,7 +23,6 @@ import (
 	"context"
 	"fmt"
 	"os"
-	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -31,40 +30,29 @@ import (
 	"github.com/godbus/dbus/v5"
 )
 
-// defaultPureGoATSPIVersion is the pure-Go AT-SPI2 protocol baseline fallback
-// used when no AT_SPI_BUS_ADDRESS is active or when the registry does not
-// expose a string "Version" triple. Unlike the cgo backend (which reports
-// libatspi's linked library patch version), pure-Go speaks D-Bus directly, and
-// live AT-SPI2 registries (e.g. MATE) do not implement
-// org.freedesktop.DBus.Properties.Get("org.a11y.atspi.Registry", "Version")
-// (returning UnknownMethod) — their introspection XML exposes only
-// `readonly u version;` (the interface spec version, not a library patch
-// triple such as "2.62.2").
-const (
-	defaultPureGoATSPIVersion = "2.62.0"
-	atspiVersionQueryTimeout  = 250 * time.Millisecond
-)
+const atspiVersionQueryTimeout = 250 * time.Millisecond
 
 var (
 	pureGoVersionOnce   sync.Once
 	pureGoVersionCached string
 )
 
-// pureGoBaselineVersion returns the pure-Go AT-SPI2 protocol baseline fallback
-// used when no AT_SPI_BUS_ADDRESS is active or the registry does not expose a
-// major.minor.micro string Version property (whereas libatspi reports its
-// linked library patch version).
+// pureGoBaselineVersion returns the pure-Go AT-SPI2 protocol fallback used
+// when no AT_SPI_BUS_ADDRESS is active or the registry does not expose a
+// uint32 "version" property.
 func pureGoBaselineVersion() string {
-	return defaultPureGoATSPIVersion
+	return GoBackendVersionFallback
 }
 
-// Version returns the AT-SPI version as a numeric major.minor.micro triple.
-// It is strictly non-activating: it never dials the session bus and never calls
-// org.a11y.Bus.GetAddress. When AT_SPI_BUS_ADDRESS is already set in the
-// environment, it performs a single short, bounded query directly against that
-// bus address and falls back to defaultPureGoATSPIVersion on any error or when
-// the registry does not expose a string "Version" triple. Otherwise it returns
-// defaultPureGoATSPIVersion immediately with zero D-Bus traffic.
+// Version returns the pure-Go AT-SPI2 backend version string (for example
+// "go-atspi/2.0"). Unlike the cgo backend, pure-Go does not link libatspi and
+// never fabricates a libatspi patch triple. It is strictly non-activating: it
+// never dials the session bus and never calls org.a11y.Bus.GetAddress. When
+// AT_SPI_BUS_ADDRESS is already set in the environment, it performs a single
+// short, bounded query directly against that bus address for the AT-SPI2
+// registry's lowercase uint32 "version" property and falls back to
+// GoBackendVersionFallback on any error or missing/zero value. Otherwise it
+// returns GoBackendVersionFallback immediately with zero D-Bus traffic.
 func Version() string {
 	pureGoVersionOnce.Do(func() {
 		pureGoVersionCached = detectPureGoATSPIVersion()
@@ -114,44 +102,14 @@ func queryRegistryVersion(ctx context.Context, caller DBusCaller) (string, bool)
 		BusName: ATSPIRegistryBusName,
 		Path:    dbus.ObjectPath(ATSPIRegistryPath),
 		Method:  dbusPropertiesGetMethod,
-		Args:    []any{ATSPIRegistryIface, "Version"},
+		Args:    []any{ATSPIRegistryIface, "version"},
 	})
 	if err != nil || len(values) != 1 {
-		// Live AT-SPI2 registries (e.g. MATE) return
-		// org.freedesktop.DBus.Error.UnknownMethod for
-		// Properties.Get("org.a11y.atspi.Registry", "Version") because they
-		// expose only `readonly u version;` (interface spec version), not a
-		// library patch version string. Return absent cleanly without logging.
 		return "", false
 	}
-	// Reject non-string values such as the uint32 interface spec version (`u`).
-	raw, ok := unwrapVariant(values[0]).(string)
-	if !ok {
+	v, ok := unwrapVariant(values[0]).(uint32)
+	if !ok || v == 0 {
 		return "", false
 	}
-	return parseATSPIVersionTriple(raw)
-}
-
-func parseATSPIVersionTriple(raw string) (string, bool) {
-	parts := strings.Split(strings.TrimSpace(raw), ".")
-	if len(parts) != 3 {
-		return "", false
-	}
-	nums := make([]int, 3)
-	for i, part := range parts {
-		if part == "" {
-			return "", false
-		}
-		for j := 0; j < len(part); j++ {
-			if part[j] < '0' || part[j] > '9' {
-				return "", false
-			}
-		}
-		n, err := strconv.Atoi(part)
-		if err != nil {
-			return "", false
-		}
-		nums[i] = n
-	}
-	return fmt.Sprintf("%d.%d.%d", nums[0], nums[1], nums[2]), true
+	return fmt.Sprintf("go-atspi/%d.0", v), true
 }

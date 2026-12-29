@@ -393,13 +393,14 @@ func TestGoAdapterSignalReaderNonBlocking(t *testing.T) {
 }
 
 func TestGoAdapterProtocolVersion(t *testing.T) {
-	// Queried version path.
+	// Queried version path (lowercase uint32 "version" property, matching version_go.go).
 	callerWithVersion := makeFakeATSPICaller(func(ctx context.Context, call DBusCall) ([]any, error) {
 		if vals, err, ok := handleRegistryAndMatch(call); ok {
 			return vals, err
 		}
-		if call.Method == dbusPropertiesGetMethod && call.BusName == ATSPIRegistryBusName {
-			return []any{dbus.MakeVariant("2.62.1")}, nil
+		if call.Method == dbusPropertiesGetMethod && call.BusName == ATSPIRegistryBusName &&
+			len(call.Args) == 2 && call.Args[1] == "version" {
+			return []any{dbus.MakeVariant(uint32(3))}, nil
 		}
 		return nil, dbus.Error{Name: "org.freedesktop.DBus.Error.UnknownProperty"}
 	})
@@ -414,14 +415,14 @@ func TestGoAdapterProtocolVersion(t *testing.T) {
 	if err := adapter.Start(context.Background()); err != nil {
 		t.Fatalf("Start: %v", err)
 	}
-	if got := adapter.ProtocolVersion(context.Background()); got != "2.62.1" {
-		t.Fatalf("queried ProtocolVersion = %q, want 2.62.1", got)
+	if got := adapter.ProtocolVersion(context.Background()); got != "go-atspi/3.0" {
+		t.Fatalf("queried ProtocolVersion = %q, want go-atspi/3.0", got)
 	}
 	if err := adapter.Stop(context.Background()); err != nil {
 		t.Fatalf("Stop: %v", err)
 	}
 
-	// Fallback path when registry does not expose Version.
+	// Fallback path when registry does not expose "version".
 	callerNoVersion := makeFakeATSPICaller(func(ctx context.Context, call DBusCall) ([]any, error) {
 		if vals, err, ok := handleRegistryAndMatch(call); ok {
 			return vals, err
@@ -1304,6 +1305,10 @@ func TestGoAdapterEnrichCacheMissLiveEvents(t *testing.T) {
 		_ = adapter.Stop(ctx)
 		waitForGoroutinesAtMost(t, baseline, 0)
 	}()
+
+	// Disable sound-geometry capture so this test specifically verifies that
+	// enrichEvent's FetchNode options remain bounded (no children/extents/text).
+	adapter.SetCaptureSoundGeometry(false)
 
 	// 1. Live focus: event on uncached entry.
 	signals <- atspiEventSignal(bus, entryPath, ATSPIEventInterfaceBase+"Focus", "Focus", "", 0, int32(0))
@@ -3194,5 +3199,582 @@ func TestGoAdapterCacheInvalidationOnRemoveAndMutableEvents(t *testing.T) {
 		if !entry.Has(CacheFieldInterfaces) {
 			t.Fatalf("event %q cleared immutable CacheFieldInterfaces", ev.Type)
 		}
+	}
+}
+
+func TestGoAdapterSlowCaptureDoesNotBlockOwnerLoop(t *testing.T) {
+	baseline := runtime.NumGoroutine()
+	const bus = ":1.910"
+	const otherBus = ":1.911"
+	id1 := ObjectID{BusName: bus, Path: "/org/a11y/atspi/accessible/remove1"}
+	id2 := ObjectID{BusName: bus, Path: "/org/a11y/atspi/accessible/defunct2"}
+
+	captureStarted := make(chan struct{})
+	releaseCapture := make(chan struct{})
+	var startOnce, releaseOnce sync.Once
+	release := func() { releaseOnce.Do(func() { close(releaseCapture) }) }
+
+	signals := make(chan *dbus.Signal, 16)
+	caller := makeFakeATSPICaller(func(ctx context.Context, call DBusCall) ([]any, error) {
+		if vals, err, ok := handleRegistryAndMatch(call); ok {
+			return vals, err
+		}
+		if call.BusName == ATSPIRegistryBusName && string(call.Path) == ATSPIRootPath && call.Method == ATSPIAccessibleGetRole {
+			startOnce.Do(func() { close(captureStarted) })
+			select {
+			case <-releaseCapture:
+			case <-time.After(500 * time.Millisecond):
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
+			return []any{ATSPIRoleDesktopFrame}, nil
+		}
+		if call.BusName == ATSPIRegistryBusName && string(call.Path) == ATSPIRootPath {
+			if vals, err, ok := handleSimpleAccessible(ATSPIRoleDesktopFrame, "main", nil, []uint32{0})(call); ok {
+				return vals, err
+			}
+		}
+		return nil, dbus.Error{Name: "org.freedesktop.DBus.Error.UnknownMethod"}
+	})
+
+	adapter := NewGoAdapter(GoAdapterConfig{
+		Transport:          GoBackendTransport{Shared: caller, Signals: signals},
+		EventTypes:         []string{},
+		CaptureTimeout:     2 * time.Second,
+		CachePrepareBudget: 20 * time.Millisecond,
+	})
+	if err := adapter.Start(context.Background()); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	defer func() {
+		release()
+		_ = adapter.Stop(context.Background())
+		waitForGoroutinesAtMost(t, baseline, 0)
+	}()
+
+	run := adapter.currentRun()
+	run.refs.Retain(GoObjectRef{ID: ObjectID{BusName: otherBus, Path: "/org/a11y/atspi/accessible/root"}, Generation: 1})
+	cache := run.registry.Cache(bus)
+	seedItem := func(id ObjectID) {
+		cache.mu.Lock()
+		cache.items[id] = CachedCacheItem{
+			Item: CacheItem{
+				Object:     DBusObjRef{BusName: bus, Path: dbus.ObjectPath(id.Path)},
+				Name:       "item",
+				Role:       ATSPIRolePushButton,
+				States:     []uint32{1 << ATSPIStateShowing, 0},
+				Interfaces: []string{ATSPIAccessibleIface},
+			},
+			Fields: CacheFieldObject | CacheFieldName | CacheFieldRole | CacheFieldStates | CacheFieldInterfaces,
+		}
+		cache.mu.Unlock()
+	}
+	seedItem(id1)
+	seedItem(id2)
+
+	// Record initial invalidations after seeding.
+	invBefore := adapter.TreeInvalidations()
+
+	captureDone := make(chan error, 1)
+	go func() {
+		_, err := adapter.CaptureDesktop(context.Background())
+		captureDone <- err
+	}()
+
+	select {
+	case <-captureStarted:
+	case <-time.After(2 * time.Second):
+		t.Fatal("CaptureDesktop did not start")
+	}
+
+	// 1. NameOwnerChanged must be handled immediately while CaptureDesktop is blocked.
+	signals <- &dbus.Signal{
+		Sender: DBusDaemonBusName,
+		Path:   dbus.ObjectPath(DBusDaemonPath),
+		Name:   DBusDaemonInterface + ".NameOwnerChanged",
+		Body:   []any{otherBus, otherBus, ""},
+	}
+	// 2. Cache.RemoveAccessible must be handled immediately while CaptureDesktop is blocked.
+	signals <- &dbus.Signal{
+		Sender: bus,
+		Path:   dbus.ObjectPath(CachePath),
+		Name:   CacheInterface + ".RemoveAccessible",
+		Body:   []any{[]any{bus, dbus.ObjectPath(id1.Path)}},
+	}
+	// 3. Defunct state-changed event must invalidate id2 immediately on runOwner.
+	signals <- &dbus.Signal{
+		Sender: bus,
+		Path:   dbus.ObjectPath(id2.Path),
+		Name:   "org.a11y.atspi.Event.Object.StateChanged",
+		Body:   []any{"defunct", int32(1), int32(0), dbus.MakeVariant(int32(0)), map[string]dbus.Variant{}},
+	}
+
+	deadline := time.Now().Add(350 * time.Millisecond)
+	for time.Now().Before(deadline) {
+		_, has1 := cache.CachedItem(id1)
+		_, has2 := cache.CachedItem(id2)
+		if !has1 && !has2 && adapter.TreeInvalidations() > invBefore {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	if _, ok := cache.CachedItem(id1); ok {
+		t.Fatal("Cache.RemoveAccessible was blocked by slow CaptureDesktop")
+	}
+	if _, ok := cache.CachedItem(id2); ok {
+		t.Fatal("Defunct invalidation was blocked by slow CaptureDesktop")
+	}
+	if adapter.TreeInvalidations() <= invBefore {
+		t.Fatal("NameOwnerChanged was blocked by slow CaptureDesktop")
+	}
+
+	// Confirm capture is still waiting when we checked the owner loop.
+	select {
+	case err := <-captureDone:
+		t.Fatalf("CaptureDesktop finished prematurely before owner-loop assertions: %v", err)
+	default:
+	}
+
+	release()
+	select {
+	case err := <-captureDone:
+		if err != nil {
+			t.Fatalf("CaptureDesktop: %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("CaptureDesktop did not finish after releasing gate")
+	}
+}
+
+func TestGoAdapterSecureInputCancelsInFlightWorkers(t *testing.T) {
+	baseline := runtime.NumGoroutine()
+	const bus = ":1.920"
+	enrichID := ObjectID{BusName: bus, Path: "/org/a11y/atspi/accessible/enrich"}
+	docID := ObjectID{BusName: bus, Path: "/org/a11y/atspi/accessible/doc"}
+
+	enrichStarted := make(chan struct{})
+	enrichCanceled := make(chan struct{})
+	recoverStarted := make(chan struct{})
+	recoverCanceled := make(chan struct{})
+	captureStarted := make(chan struct{})
+	var enrichOnce, enrichCancelOnce, recoverOnce, recoverCancelOnce, captureOnce sync.Once
+
+	signals := make(chan *dbus.Signal, 8)
+	caller := makeFakeATSPICaller(func(ctx context.Context, call DBusCall) ([]any, error) {
+		if vals, err, ok := handleRegistryAndMatch(call); ok {
+			return vals, err
+		}
+		if call.BusName == ATSPIRegistryBusName && string(call.Path) == ATSPIRootPath && call.Method == ATSPIAccessibleGetChildren {
+			recoverOnce.Do(func() { close(recoverStarted) })
+			<-ctx.Done()
+			recoverCancelOnce.Do(func() { close(recoverCanceled) })
+			return nil, ctx.Err()
+		}
+		if call.BusName == bus && string(call.Path) == enrichID.Path {
+			enrichOnce.Do(func() { close(enrichStarted) })
+			<-ctx.Done()
+			enrichCancelOnce.Do(func() { close(enrichCanceled) })
+			return nil, ctx.Err()
+		}
+		if call.BusName == bus && string(call.Path) == docID.Path {
+			captureOnce.Do(func() { close(captureStarted) })
+			<-ctx.Done()
+			return nil, ctx.Err()
+		}
+		return nil, dbus.Error{Name: "org.freedesktop.DBus.Error.UnknownMethod"}
+	})
+
+	adapter := NewGoAdapter(GoAdapterConfig{
+		Transport:          GoBackendTransport{Shared: caller, Signals: signals},
+		EventTypes:         []string{},
+		CaptureTimeout:     5 * time.Second,
+		CachePrepareBudget: 20 * time.Millisecond,
+	})
+	if err := adapter.Start(context.Background()); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	defer func() {
+		_ = adapter.Stop(context.Background())
+		waitForGoroutinesAtMost(t, baseline, 0)
+	}()
+
+	// Seed foreground so recoverGoForeground issues a desktop GetChildren call.
+	adapter.foreground.Store(&ForegroundState{
+		Client: xorg.Foreground{Known: true, Window: 42, PID: 1234},
+		Epoch:  1,
+	})
+	adapter.retainFocusObject(docID)
+
+	// Start capture worker.
+	captureErrCh := make(chan error, 1)
+	go func() {
+		_, err := adapter.CaptureDocument(context.Background(), docID)
+		captureErrCh <- err
+	}()
+	// Start recovery worker.
+	adapter.currentRun().recoverUnlock <- struct{}{}
+	// Start enrich worker.
+	signals <- &dbus.Signal{
+		Sender: bus,
+		Path:   dbus.ObjectPath(enrichID.Path),
+		Name:   "org.a11y.atspi.Event.Focus.Focus",
+		Body:   []any{"", int32(0), int32(0), dbus.MakeVariant(int32(0)), map[string]dbus.Variant{}},
+	}
+
+	for name, ch := range map[string]chan struct{}{
+		"enrich":   enrichStarted,
+		"recover":  recoverStarted,
+		"capture":  captureStarted,
+	} {
+		select {
+		case <-ch:
+		case <-time.After(2 * time.Second):
+			t.Fatalf("%s worker did not enter provider call", name)
+		}
+	}
+
+	adapter.SetSecureInputActive(true)
+
+	for name, ch := range map[string]chan struct{}{
+		"enrich canceled":  enrichCanceled,
+		"recover canceled": recoverCanceled,
+	} {
+		select {
+		case <-ch:
+		case <-time.After(2 * time.Second):
+			t.Fatalf("%s did not happen after SetSecureInputActive(true)", name)
+		}
+	}
+	select {
+	case err := <-captureErrCh:
+		if !errors.Is(err, ErrSecureInputActive) {
+			t.Fatalf("CaptureDocument err = %v, want ErrSecureInputActive", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("CaptureDocument did not exit after SetSecureInputActive(true)")
+	}
+
+	// Ensure no events emitted and no tree installed.
+	select {
+	case ev := <-adapter.Events():
+		t.Fatalf("unexpected event emitted during secure lock: %+v", ev)
+	default:
+	}
+	if adapter.Tree() != nil {
+		t.Fatal("unexpected tree installed during secure lock")
+	}
+}
+
+func TestGoAdapterEnrichWorkerPreservesSelectionBeforeActiveDescendant(t *testing.T) {
+	baseline := runtime.NumGoroutine()
+	const bus = ":1.930"
+	listID := ObjectID{BusName: bus, Path: "/org/a11y/atspi/accessible/list"}
+	itemID := ObjectID{BusName: bus, Path: "/org/a11y/atspi/accessible/item"}
+
+	signals := make(chan *dbus.Signal, 8)
+	caller := makeFakeATSPICaller(func(ctx context.Context, call DBusCall) ([]any, error) {
+		if vals, err, ok := handleRegistryAndMatch(call); ok {
+			return vals, err
+		}
+		if call.BusName == bus && string(call.Path) == listID.Path {
+			if call.Method == ATSPIAccessibleGetRole {
+				time.Sleep(50 * time.Millisecond)
+			}
+			if vals, err, ok := handleSimpleAccessible(ATSPIRoleList, "Inbox", nil, encodeTestStateWords(ATSPIStateVisible, ATSPIStateShowing))(call); ok {
+				if call.Method == ATSPIAccessibleGetRoleName {
+					return []any{"list"}, nil
+				}
+				return vals, err
+			}
+		}
+		return nil, dbus.Error{Name: "org.freedesktop.DBus.Error.UnknownMethod"}
+	})
+
+	adapter := NewGoAdapter(GoAdapterConfig{
+		Transport:          GoBackendTransport{Shared: caller, Signals: signals},
+		EventTypes:         []string{},
+		CaptureTimeout:     2 * time.Second,
+		CachePrepareBudget: 20 * time.Millisecond,
+	})
+	if err := adapter.Start(context.Background()); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	defer func() {
+		_ = adapter.Stop(context.Background())
+		waitForGoroutinesAtMost(t, baseline, 0)
+	}()
+
+	tree, err := NewAccessibleTree(listID, []TreeNode{
+		{
+			Snapshot: Snapshot{BusName: bus, Path: listID.Path, Role: "list", Name: "Inbox", ChildCount: 1, ChildCountKnown: true, Showing: true, Visible: true, StatesKnown: true},
+			Children: []ObjectID{itemID},
+		},
+		{
+			Snapshot: Snapshot{BusName: bus, Path: itemID.Path, Role: "list item", Name: "First", Showing: true, Visible: true, StatesKnown: true},
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewAccessibleTree: %v", err)
+	}
+	adapter.stateMu.Lock()
+	adapter.tree = tree
+	adapter.stateMu.Unlock()
+
+	// Send SelectionChangedEvent (slow 50ms enrichment because list has children)
+	// immediately followed by ActiveDescendantEvent (fast cached hit).
+	signals <- &dbus.Signal{
+		Sender: bus,
+		Path:   dbus.ObjectPath(listID.Path),
+		Name:   "org.a11y.atspi.Event.Object.SelectionChanged",
+		Body:   []any{"", int32(0), int32(0), dbus.MakeVariant(int32(0)), map[string]dbus.Variant{}},
+	}
+	signals <- &dbus.Signal{
+		Sender: bus,
+		Path:   dbus.ObjectPath(itemID.Path),
+		Name:   "org.a11y.atspi.Event.Object.ActiveDescendantChanged",
+		Body:   []any{"", int32(0), int32(0), dbus.MakeVariant(int32(0)), map[string]dbus.Variant{}},
+	}
+
+	var got []Event
+	for i := 0; i < 2; i++ {
+		select {
+		case ev := <-adapter.Events():
+			got = append(got, ev)
+		case <-time.After(2 * time.Second):
+			t.Fatalf("timed out waiting for event %d (got %d)", i+1, len(got))
+		}
+	}
+	if got[0].Type != SelectionChangedEvent {
+		t.Fatalf("first event = %q, want %q", got[0].Type, SelectionChangedEvent)
+	}
+	if got[1].Type != ActiveDescendantEvent {
+		t.Fatalf("second event = %q, want %q", got[1].Type, ActiveDescendantEvent)
+	}
+}
+
+func TestGoAdapterStopDrainsSlowWorkersCleanly(t *testing.T) {
+	baseline := runtime.NumGoroutine()
+	const bus = ":1.940"
+	enrichID := ObjectID{BusName: bus, Path: "/org/a11y/atspi/accessible/enrich"}
+	docID := ObjectID{BusName: bus, Path: "/org/a11y/atspi/accessible/doc"}
+
+	enrichStarted := make(chan struct{})
+	recoverStarted := make(chan struct{})
+	captureStarted := make(chan struct{})
+	var enrichOnce, recoverOnce, captureOnce sync.Once
+
+	signals := make(chan *dbus.Signal, 8)
+	caller := makeFakeATSPICaller(func(ctx context.Context, call DBusCall) ([]any, error) {
+		if vals, err, ok := handleRegistryAndMatch(call); ok {
+			return vals, err
+		}
+		if call.BusName == ATSPIRegistryBusName && string(call.Path) == ATSPIRootPath && call.Method == ATSPIAccessibleGetChildren {
+			recoverOnce.Do(func() { close(recoverStarted) })
+			<-ctx.Done()
+			return nil, ctx.Err()
+		}
+		if call.BusName == bus && string(call.Path) == enrichID.Path {
+			enrichOnce.Do(func() { close(enrichStarted) })
+			<-ctx.Done()
+			return nil, ctx.Err()
+		}
+		if call.BusName == bus && string(call.Path) == docID.Path {
+			captureOnce.Do(func() { close(captureStarted) })
+			<-ctx.Done()
+			return nil, ctx.Err()
+		}
+		return nil, dbus.Error{Name: "org.freedesktop.DBus.Error.UnknownMethod"}
+	})
+
+	adapter := NewGoAdapter(GoAdapterConfig{
+		Transport:          GoBackendTransport{Shared: caller, Signals: signals},
+		EventTypes:         []string{},
+		CaptureTimeout:     5 * time.Second,
+		CachePrepareBudget: 20 * time.Millisecond,
+	})
+	if err := adapter.Start(context.Background()); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	run := adapter.currentRun()
+	adapter.foreground.Store(&ForegroundState{
+		Client: xorg.Foreground{Known: true, Window: 7, PID: 777},
+		Epoch:  1,
+	})
+	adapter.retainFocusObject(docID)
+
+	captureErrCh := make(chan error, 1)
+	go func() {
+		_, err := adapter.CaptureDocument(context.Background(), docID)
+		captureErrCh <- err
+	}()
+	run.recoverUnlock <- struct{}{}
+	signals <- &dbus.Signal{
+		Sender: bus,
+		Path:   dbus.ObjectPath(enrichID.Path),
+		Name:   "org.a11y.atspi.Event.Focus.Focus",
+		Body:   []any{"", int32(0), int32(0), dbus.MakeVariant(int32(0)), map[string]dbus.Variant{}},
+	}
+
+	for name, ch := range map[string]chan struct{}{
+		"enrich":  enrichStarted,
+		"recover": recoverStarted,
+		"capture": captureStarted,
+	} {
+		select {
+		case <-ch:
+		case <-time.After(2 * time.Second):
+			t.Fatalf("%s worker did not start", name)
+		}
+	}
+
+	stopCtx, stopCancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer stopCancel()
+	if err := adapter.Stop(stopCtx); err != nil {
+		t.Fatalf("Stop: %v", err)
+	}
+
+	for name, ch := range map[string]chan struct{}{
+		"readerDone":   run.readerDone,
+		"ownerDone":    run.ownerDone,
+		"enrichDone":   run.enrichDone,
+		"captureDone":  run.captureDone,
+		"recoveryDone": run.recoveryDone,
+	} {
+		select {
+		case <-ch:
+		default:
+			t.Fatalf("%s was not closed by Stop", name)
+		}
+	}
+
+	select {
+	case err := <-captureErrCh:
+		if err == nil {
+			t.Fatal("CaptureDocument unexpectedly succeeded during Stop")
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("CaptureDocument deadlocked during Stop")
+	}
+	waitForGoroutinesAtMost(t, baseline, 0)
+}
+
+func TestGoAdapterEnrichSoundGeometry(t *testing.T) {
+	const bus = ":1.950"
+	frameID := ObjectID{BusName: bus, Path: "/org/a11y/atspi/accessible/frame"}
+	btnID := ObjectID{BusName: bus, Path: "/org/a11y/atspi/accessible/btn"}
+
+	visibleStates := encodeTestStateWords(ATSPIStateVisible, ATSPIStateShowing)
+	caller := makeFakeATSPICaller(func(_ context.Context, call DBusCall) ([]any, error) {
+		if vals, err, ok := handleRegistryAndMatch(call); ok {
+			return vals, err
+		}
+		switch {
+		case call.BusName == bus && string(call.Path) == btnID.Path:
+			switch call.Method {
+			case ATSPIAccessibleGetInterfaces:
+				return []any{[]string{ATSPIAccessibleIface, ATSPIComponentIface}}, nil
+			case ATSPIComponentGetExtents:
+				return []any{[]any{int32(25), int32(40), int32(120), int32(30)}}, nil
+			case dbusPropertiesGetMethod:
+				if len(call.Args) == 2 && call.Args[1] == "Parent" {
+					return []any{dbus.MakeVariant([]any{bus, dbus.ObjectPath(frameID.Path)})}, nil
+				}
+			}
+			if vals, err, ok := handleSimpleAccessible(ATSPIRolePushButton, "OK", nil, visibleStates)(call); ok {
+				if call.Method == ATSPIAccessibleGetRoleName {
+					return []any{"push button"}, nil
+				}
+				return vals, err
+			}
+		case call.BusName == bus && string(call.Path) == frameID.Path:
+			switch call.Method {
+			case ATSPIAccessibleGetRoleName:
+				return []any{"frame"}, nil
+			case ATSPIAccessibleGetState:
+				return []any{visibleStates}, nil
+			case ATSPIAccessibleGetInterfaces:
+				return []any{[]string{ATSPIAccessibleIface, ATSPIComponentIface}}, nil
+			case ATSPIComponentGetExtents:
+				return []any{[]any{int32(10), int32(20), int32(800), int32(600)}}, nil
+			}
+		}
+		return nil, dbus.Error{Name: "org.freedesktop.DBus.Error.UnknownMethod"}
+	})
+
+	signals := make(chan *dbus.Signal, 4)
+	adapter := NewGoAdapter(GoAdapterConfig{
+		Transport:          GoBackendTransport{Shared: caller, Signals: signals},
+		EventTypes:         []string{},
+		CaptureTimeout:     2 * time.Second,
+		CachePrepareBudget: 20 * time.Millisecond,
+	})
+	if err := adapter.Start(context.Background()); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	defer func() { _ = adapter.Stop(context.Background()) }()
+
+	// 1. mergeEnrichedSnapshot copies SoundGeometry when only ReferenceKnown is set.
+	var dst Snapshot
+	refOnly := SoundGeometry{
+		Reference:      Rectangle{X: 1, Y: 2, Width: 300, Height: 200},
+		ReferenceKnown: true,
+	}
+	mergeEnrichedSnapshot(&dst, Snapshot{SoundGeometry: refOnly}, AccessibleNameEvent, 0)
+	if !dst.SoundGeometry.ReferenceKnown || dst.SoundGeometry.Reference != refOnly.Reference {
+		t.Fatalf("mergeEnrichedSnapshot dropped ReferenceKnown SoundGeometry: %+v", dst.SoundGeometry)
+	}
+
+	// 2. Live AccessibleNameEvent enriches SoundGeometry (object + reference frame).
+	ev := NewEvent(AccessibleNameEvent, Snapshot{BusName: bus, Path: btnID.Path})
+	adapter.enrichEvent(ATSPIEvent{
+		Type:   AccessibleNameEvent,
+		Source: ATSPIObjectReference{BusName: bus, Path: dbus.ObjectPath(btnID.Path)},
+	}, &ev)
+	if !ev.Source.SoundGeometry.ObjectKnown {
+		t.Fatalf("expected ObjectKnown sound geometry, got %+v", ev.Source.SoundGeometry)
+	}
+	if got := ev.Source.SoundGeometry.Object; got != (Rectangle{X: 25, Y: 40, Width: 120, Height: 30}) {
+		t.Fatalf("object rect = %+v, want {25 40 120 30}", got)
+	}
+	if !ev.Source.SoundGeometry.ReferenceKnown {
+		t.Fatalf("expected ReferenceKnown sound geometry, got %+v", ev.Source.SoundGeometry)
+	}
+	if got := ev.Source.SoundGeometry.Reference; got != (Rectangle{X: 10, Y: 20, Width: 800, Height: 600}) {
+		t.Fatalf("reference rect = %+v, want {10 20 800 600}", got)
+	}
+
+	// 3. Cached node emitting AccessibleNameEvent still enriches SoundGeometry.
+	cachedTree, err := NewAccessibleTree(frameID, []TreeNode{
+		{
+			Snapshot: Snapshot{BusName: bus, Path: frameID.Path, Role: "frame", Name: "Frame", Showing: true, Visible: true, StatesKnown: true},
+			Children: []ObjectID{btnID},
+		},
+		{
+			Snapshot: Snapshot{BusName: bus, Path: btnID.Path, Role: "push button", Name: "OK", Showing: true, Visible: true, StatesKnown: true},
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewAccessibleTree: %v", err)
+	}
+	adapter.stateMu.Lock()
+	adapter.tree = cachedTree
+	adapter.stateMu.Unlock()
+
+	cachedEv := NewEvent(AccessibleNameEvent, Snapshot{BusName: bus, Path: btnID.Path})
+	adapter.enrichEvent(ATSPIEvent{
+		Type:   AccessibleNameEvent,
+		Source: ATSPIObjectReference{BusName: bus, Path: dbus.ObjectPath(btnID.Path)},
+	}, &cachedEv)
+	if !cachedEv.Source.SoundGeometry.ObjectKnown {
+		t.Fatalf("cached AccessibleNameEvent missing ObjectKnown sound geometry: %+v", cachedEv.Source.SoundGeometry)
+	}
+	if got := cachedEv.Source.SoundGeometry.Object; got != (Rectangle{X: 25, Y: 40, Width: 120, Height: 30}) {
+		t.Fatalf("cached object rect = %+v, want {25 40 120 30}", got)
+	}
+	if !cachedEv.Source.SoundGeometry.ReferenceKnown {
+		t.Fatalf("cached AccessibleNameEvent missing ReferenceKnown sound geometry: %+v", cachedEv.Source.SoundGeometry)
+	}
+	if got := cachedEv.Source.SoundGeometry.Reference; got != (Rectangle{X: 10, Y: 20, Width: 800, Height: 600}) {
+		t.Fatalf("cached reference rect = %+v, want {10 20 800 600}", got)
 	}
 }
