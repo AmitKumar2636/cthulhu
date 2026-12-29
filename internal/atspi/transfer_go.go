@@ -276,7 +276,8 @@ func (r *GoTransferReader) readBoundedTextOrSelection(ctx context.Context, busNa
 	caretValues, err := r.call(ctx, DBusCall{
 		BusName: busName,
 		Path:    path,
-		Method:  ATSPITextGetCaretOffset,
+		Method:  dbusPropertiesGetMethod,
+		Args:    []any{ATSPITextIface, atspiTextCaretOffset},
 	})
 	if err != nil {
 		if errors.Is(err, ErrDBusUnsupported) {
@@ -286,7 +287,7 @@ func (r *GoTransferReader) readBoundedTextOrSelection(ctx context.Context, busNa
 	}
 	offset, ok := decodeInt32Property(caretValues)
 	if !ok {
-		return "", false, fmt.Errorf("%w: GetCaretOffset returned unexpected value", ErrWireMalformed)
+		return "", false, fmt.Errorf("%w: Text.CaretOffset returned unexpected value", ErrWireMalformed)
 	}
 	if offset < 0 {
 		offset = 0

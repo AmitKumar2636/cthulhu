@@ -21,10 +21,23 @@ import (
 	"github.com/godbus/dbus/v5"
 )
 
+func encodeTestStateWords(states ...uint32) []uint32 {
+	words := []uint32{0, 0}
+	for _, state := range states {
+		if state >= 128 {
+			continue
+		}
+		idx := int(state / 32)
+		for len(words) <= idx {
+			words = append(words, 0)
+		}
+		words[idx] |= 1 << (state % 32)
+	}
+	return words
+}
+
 func encodeTestStateSet(states ...uint32) []any {
-	out := make([]uint32, len(states))
-	copy(out, states)
-	return []any{out}
+	return []any{encodeTestStateWords(states...)}
 }
 
 func encodeTestRef(bus, path string) []any {
@@ -565,10 +578,8 @@ func TestGoAdapterOpsRuntimeAndGeometryWrappers(t *testing.T) {
 			return []any{int32(2)}, nil
 		case ATSPITextGetNSelections:
 			return []any{int32(0)}, nil
-		case ATSPITextGetCaretOffset:
-			return []any{int32(2)}, nil
-		case ATSPITextGetCharacterCount:
-			return []any{int32(11)}, nil
+		case ATSPITextGetCaretOffset, ATSPITextGetCharacterCount:
+			t.Fatalf("legacy method %s must not be called; use Properties.Get", call.Method)
 		case ATSPITextGetStringAtOffset:
 			gran, _ := call.Args[1].(uint32)
 			if gran == ATSPITextGranularityWord {
@@ -584,6 +595,10 @@ func TestGoAdapterOpsRuntimeAndGeometryWrappers(t *testing.T) {
 			iface, _ := call.Args[0].(string)
 			prop, _ := call.Args[1].(string)
 			switch {
+			case iface == ATSPITextIface && prop == atspiTextCaretOffset:
+				return []any{dbus.MakeVariant(int32(2))}, nil
+			case iface == ATSPITextIface && prop == atspiTextCharacterCount:
+				return []any{dbus.MakeVariant(int32(11))}, nil
 			case iface == ATSPIAccessibleIface && prop == "ChildCount":
 				if string(call.Path) == ATSPIRootPath || string(call.Path) == appPath {
 					return []any{dbus.MakeVariant(int32(1))}, nil
@@ -722,10 +737,8 @@ func TestGoAdapterOpsDocumentTextActionsAndBraille(t *testing.T) {
 			return []any{true}, nil
 		case ATSPIComponentGrabFocus:
 			return []any{true}, nil
-		case ATSPITextGetCharacterCount:
-			return []any{int32(11)}, nil
-		case ATSPITextGetCaretOffset:
-			return []any{int32(3)}, nil
+		case ATSPITextGetCharacterCount, ATSPITextGetCaretOffset:
+			t.Fatalf("legacy method %s must not be called; use Properties.Get", call.Method)
 		case ATSPITextIface + ".SetCaretOffset":
 			caretCalls.Add(1)
 			return []any{true}, nil
@@ -762,6 +775,10 @@ func TestGoAdapterOpsDocumentTextActionsAndBraille(t *testing.T) {
 			iface, _ := call.Args[0].(string)
 			prop, _ := call.Args[1].(string)
 			switch {
+			case iface == ATSPITextIface && prop == atspiTextCharacterCount:
+				return []any{dbus.MakeVariant(int32(11))}, nil
+			case iface == ATSPITextIface && prop == atspiTextCaretOffset:
+				return []any{dbus.MakeVariant(int32(3))}, nil
 			case iface == ATSPIActionIface && prop == "NActions":
 				return []any{dbus.MakeVariant(int32(1))}, nil
 			case iface == ATSPIAccessibleIface && prop == "Name":

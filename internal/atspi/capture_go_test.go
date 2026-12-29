@@ -9,9 +9,13 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
+	"unicode/utf8"
+
+	"github.com/godbus/dbus/v5"
 )
 
 type fakeGoNodeFetcher struct {
@@ -382,4 +386,483 @@ func TestGoCaptureProviderGenerationChangeAborts(t *testing.T) {
 	if !errors.Is(err, ErrProviderGenerationChanged) {
 		t.Fatalf("err = %v, want ErrProviderGenerationChanged", err)
 	}
+}
+
+type fakeVisibleTextNode struct {
+	role      uint32
+	roleName  string
+	name      string
+	states    []uint32
+	ifaces    []string
+	bounds    Rectangle
+	text      string
+	caret     int32
+	charCount int32 // if > 0, overrides utf8.RuneCountInString(text)
+	lines     []fakeTextLine
+	lineErr   error
+	extErr    error
+	onTextOp  func(method string)
+}
+
+type fakeTextLine struct {
+	text   string
+	start  int32
+	end    int32
+	bounds Rectangle
+}
+
+func newFakeVisibleTextCaller(t *testing.T, id ObjectID, node fakeVisibleTextNode) *snapshotFakeCaller {
+	t.Helper()
+	return &snapshotFakeCaller{
+		handle: func(ctx context.Context, call DBusCall) ([]any, error) {
+			if string(call.Path) == ATSPIRootPath {
+				if call.Method == dbusPropertiesGetMethod {
+					return []any{dbus.MakeVariant("fake-app")}, nil
+				}
+				return nil, dbus.Error{Name: "org.freedesktop.DBus.Error.UnknownMethod"}
+			}
+			if string(call.Path) != id.Path {
+				return nil, dbus.Error{Name: "org.freedesktop.DBus.Error.UnknownObject"}
+			}
+			switch call.Method {
+			case dbusPropertiesGetMethod:
+				iface, _ := call.Args[0].(string)
+				prop, _ := call.Args[1].(string)
+				switch {
+				case iface == ATSPIAccessibleIface && prop == "Name":
+					return []any{dbus.MakeVariant(node.name)}, nil
+				case iface == ATSPIAccessibleIface && prop == "Description":
+					return []any{dbus.MakeVariant("")}, nil
+				case iface == ATSPIAccessibleIface && prop == "ChildCount":
+					return []any{dbus.MakeVariant(int32(0))}, nil
+				case iface == ATSPIAccessibleIface && prop == "Parent":
+					return []any{dbus.MakeVariant([]any{id.BusName, dbus.ObjectPath(ATSPIRootPath)})}, nil
+				case iface == ATSPITextIface && prop == atspiTextCharacterCount:
+					count := node.charCount
+					if count == 0 {
+						count = int32(utf8.RuneCountInString(node.text))
+					}
+					return []any{dbus.MakeVariant(count)}, nil
+				case iface == ATSPITextIface && prop == atspiTextCaretOffset:
+					if node.onTextOp != nil {
+						node.onTextOp(call.Method)
+					}
+					return []any{dbus.MakeVariant(node.caret)}, nil
+				}
+			case ATSPIAccessibleGetRole:
+				return []any{node.role}, nil
+			case ATSPIAccessibleGetRoleName:
+				return []any{node.roleName}, nil
+			case ATSPIAccessibleGetState:
+				return []any{append([]uint32(nil), node.states...)}, nil
+			case ATSPIAccessibleGetAttributes:
+				return []any{map[string]string{}}, nil
+			case ATSPIAccessibleGetInterfaces:
+				return []any{append([]string(nil), node.ifaces...)}, nil
+			case ATSPIAccessibleGetApplication:
+				return []any{[]any{id.BusName, dbus.ObjectPath(ATSPIRootPath)}}, nil
+			case ATSPIComponentGetExtents:
+				b := node.bounds
+				return []any{[]any{b.X, b.Y, b.Width, b.Height}}, nil
+			case ATSPITextGetStringAtOffset:
+				if node.onTextOp != nil {
+					node.onTextOp(call.Method)
+				}
+				if node.lineErr != nil {
+					return nil, node.lineErr
+				}
+				offset, _ := call.Args[0].(int32)
+				for _, line := range node.lines {
+					if offset >= line.start && offset < line.end {
+						return []any{line.text, line.start, line.end}, nil
+					}
+				}
+				return []any{"", int32(-1), int32(-1)}, nil
+			case ATSPITextGetText:
+				if node.onTextOp != nil {
+					node.onTextOp(call.Method)
+				}
+				start, _ := call.Args[0].(int32)
+				end, _ := call.Args[1].(int32)
+				runes := []rune(node.text)
+				if start < 0 || int(start) >= len(runes) {
+					return []any{""}, nil
+				}
+				if int(end) > len(runes) {
+					end = int32(len(runes))
+				}
+				return []any{string(runes[start:end])}, nil
+			case ATSPITextGetRangeExtents:
+				if node.onTextOp != nil {
+					node.onTextOp(call.Method)
+				}
+				if node.extErr != nil {
+					return nil, node.extErr
+				}
+				start, _ := call.Args[0].(int32)
+				end, _ := call.Args[1].(int32)
+				var union Rectangle
+				for _, line := range node.lines {
+					if line.end <= start || line.start >= end {
+						continue
+					}
+					b := line.bounds
+					if !b.Valid() {
+						continue
+					}
+					if !union.Valid() {
+						union = b
+						continue
+					}
+					left := min(union.X, b.X)
+					top := min(union.Y, b.Y)
+					right := max(union.X+union.Width, b.X+b.Width)
+					bottom := max(union.Y+union.Height, b.Y+b.Height)
+					union = Rectangle{X: left, Y: top, Width: right - left, Height: bottom - top}
+				}
+				if !union.Valid() {
+					return []any{[]any{int32(0), int32(0), int32(0), int32(0)}}, nil
+				}
+				return []any{[]any{union.X, union.Y, union.Width, union.Height}}, nil
+			}
+			return nil, dbus.Error{Name: "org.freedesktop.DBus.Error.UnknownMethod"}
+		},
+	}
+}
+
+func TestGoCaptureVisibleTextGTKLabelAndVTETerminal(t *testing.T) {
+	states := encodeTestStateWords(ATSPIStateVisible, ATSPIStateShowing, ATSPIStateSensitive)
+	ifaces := []string{ATSPIAccessibleIface, ATSPIComponentIface, ATSPITextIface}
+
+	t.Run("GTK label review mode", func(t *testing.T) {
+		id := NewObjectID(":1.40", "/org/gtk/label")
+		const text = "Café 猫\nSecond line"
+		caller := newFakeVisibleTextCaller(t, id, fakeVisibleTextNode{
+			role:     ATSPIRoleLabel,
+			roleName: "label",
+			name:     "Review text probe",
+			states:   states,
+			ifaces:   ifaces,
+			bounds:   Rectangle{X: 10, Y: 20, Width: 200, Height: 40},
+			text:     text,
+			caret:    5,
+			lines: []fakeTextLine{
+				{text: "Café 猫\n", start: 0, end: 7, bounds: Rectangle{X: 10, Y: 20, Width: 120, Height: 20}},
+				{text: "Second line", start: 7, end: 18, bounds: Rectangle{X: 10, Y: 40, Width: 160, Height: 20}},
+			},
+		})
+		fetcher, _ := newSnapshotTestFetcher(t, caller)
+		adapter := NewGoSnapshotNodeFetcher(fetcher)
+
+		data, err := adapter.FetchNode(context.Background(), id, GoCaptureOptions{
+			Root:          id,
+			ReviewBusName: id.BusName,
+		})
+		if err != nil {
+			t.Fatalf("FetchNode failed: %v", err)
+		}
+		if !data.Text.Known || data.Text.Limited || data.Text.Issue != "" {
+			t.Fatalf("unexpected VisibleText state: %+v", data.Text)
+		}
+		if !data.Text.CaretKnown || data.Text.CaretOffset != 5 {
+			t.Fatalf("caret = (%v, %d), want (true, 5)", data.Text.CaretKnown, data.Text.CaretOffset)
+		}
+		if len(data.Text.Ranges) != 2 {
+			t.Fatalf("len(Ranges) = %d, want 2: %+v", len(data.Text.Ranges), data.Text.Ranges)
+		}
+		if data.Text.Ranges[0].Text != "Café 猫" || data.Text.Ranges[0].Start != 0 || data.Text.Ranges[0].End != 6 {
+			t.Fatalf("range[0] = %+v", data.Text.Ranges[0])
+		}
+		if data.Text.Ranges[0].Bounds != (Rectangle{X: 10, Y: 20, Width: 120, Height: 20}) {
+			t.Fatalf("range[0].Bounds = %+v", data.Text.Ranges[0].Bounds)
+		}
+		if data.Text.Ranges[1].Text != "Second line" || data.Text.Ranges[1].Start != 7 || data.Text.Ranges[1].End != 18 {
+			t.Fatalf("range[1] = %+v", data.Text.Ranges[1])
+		}
+		if !data.Text.valid(data.Geometry) {
+			t.Fatalf("VisibleText failed tree validation: text=%+v geom=%+v", data.Text, data.Geometry)
+		}
+	})
+
+	t.Run("VTE terminal review mode", func(t *testing.T) {
+		id := NewObjectID(":1.41", "/org/vte/term")
+		const text = "Café 猫\n\nSecond line"
+		caller := newFakeVisibleTextCaller(t, id, fakeVisibleTextNode{
+			role:     ATSPIRoleTerminal,
+			roleName: "terminal",
+			states:   states,
+			ifaces:   ifaces,
+			bounds:   Rectangle{X: 0, Y: 0, Width: 300, Height: 60},
+			text:     text,
+			caret:    8,
+			lines: []fakeTextLine{
+				{text: "Café 猫\n", start: 0, end: 7, bounds: Rectangle{X: 0, Y: 0, Width: 120, Height: 20}},
+				{text: "\n", start: 7, end: 8, bounds: Rectangle{X: 0, Y: 20, Width: 10, Height: 20}},
+				{text: "Second line", start: 8, end: 19, bounds: Rectangle{X: 0, Y: 40, Width: 180, Height: 20}},
+			},
+		})
+		fetcher, _ := newSnapshotTestFetcher(t, caller)
+		adapter := NewGoSnapshotNodeFetcher(fetcher)
+
+		data, err := adapter.FetchNode(context.Background(), id, GoCaptureOptions{
+			Root:          id,
+			ReviewBusName: id.BusName,
+		})
+		if err != nil {
+			t.Fatalf("FetchNode failed: %v", err)
+		}
+		if !data.Text.Known || data.Text.Limited {
+			t.Fatalf("unexpected VisibleText state: %+v", data.Text)
+		}
+		if !data.Text.CaretKnown || data.Text.CaretOffset != 8 {
+			t.Fatalf("caret = (%v, %d), want (true, 8)", data.Text.CaretKnown, data.Text.CaretOffset)
+		}
+		if len(data.Text.Ranges) != 3 {
+			t.Fatalf("len(Ranges) = %d, want 3: %+v", len(data.Text.Ranges), data.Text.Ranges)
+		}
+		if data.Text.Ranges[1].Text != "\n" {
+			t.Fatalf("blank terminal row = %+v, want newline range", data.Text.Ranges[1])
+		}
+		if !data.Text.valid(data.Geometry) {
+			t.Fatalf("VisibleText failed tree validation: text=%+v geom=%+v", data.Text, data.Geometry)
+		}
+	})
+
+	t.Run("DocumentText mode populates VisibleText", func(t *testing.T) {
+		id := NewObjectID(":1.42", "/org/doc/p")
+		const text = "Hello world"
+		caller := newFakeVisibleTextCaller(t, id, fakeVisibleTextNode{
+			role:     ATSPIRoleParagraph,
+			roleName: "paragraph",
+			states:   states,
+			ifaces:   ifaces,
+			bounds:   Rectangle{X: 5, Y: 5, Width: 150, Height: 20},
+			text:     text,
+			caret:    3,
+			lines: []fakeTextLine{
+				{text: text, start: 0, end: int32(utf8.RuneCountInString(text)), bounds: Rectangle{X: 5, Y: 5, Width: 150, Height: 20}},
+			},
+		})
+		fetcher, _ := newSnapshotTestFetcher(t, caller)
+		adapter := NewGoSnapshotNodeFetcher(fetcher)
+
+		data, err := adapter.FetchNode(context.Background(), id, GoCaptureOptions{
+			Root:         id,
+			Document:     true,
+			DocumentText: true,
+		})
+		if err != nil {
+			t.Fatalf("FetchNode failed: %v", err)
+		}
+		if !data.Text.Known || len(data.Text.Ranges) != 1 || data.Text.Ranges[0].Text != text {
+			t.Fatalf("unexpected DocumentText VisibleText: %+v", data.Text)
+		}
+		if !data.Text.CaretKnown || data.Text.CaretOffset != 3 {
+			t.Fatalf("caret = (%v, %d), want (true, 3)", data.Text.CaretKnown, data.Text.CaretOffset)
+		}
+		if !data.Text.valid(data.Geometry) {
+			t.Fatalf("DocumentText VisibleText failed validation: %+v", data.Text)
+		}
+	})
+}
+
+func TestGoCaptureVisibleTextSkipsPasswordAndIncludeTextFalseAndEmpty(t *testing.T) {
+	states := encodeTestStateWords(ATSPIStateVisible, ATSPIStateShowing, ATSPIStateSensitive)
+	ifaces := []string{ATSPIAccessibleIface, ATSPIComponentIface, ATSPITextIface}
+
+	t.Run("password node leaves VisibleText empty", func(t *testing.T) {
+		id := NewObjectID(":1.50", "/org/gtk/password")
+		caller := newFakeVisibleTextCaller(t, id, fakeVisibleTextNode{
+			role:     ATSPIRolePasswordText,
+			roleName: "password text",
+			states:   states,
+			ifaces:   ifaces,
+			bounds:   Rectangle{X: 0, Y: 0, Width: 120, Height: 20},
+			text:     "super-secret",
+			caret:    4,
+		})
+		fetcher, _ := newSnapshotTestFetcher(t, caller)
+		adapter := NewGoSnapshotNodeFetcher(fetcher)
+
+		data, err := adapter.FetchNode(context.Background(), id, GoCaptureOptions{
+			Root:          id,
+			ReviewBusName: id.BusName,
+		})
+		if err != nil {
+			t.Fatalf("FetchNode failed: %v", err)
+		}
+		if data.Text.Known || data.Text.Limited || len(data.Text.Ranges) != 0 || data.Text.CaretKnown {
+			t.Fatalf("password node leaked VisibleText: %+v", data.Text)
+		}
+		if caller.countMethod(ATSPITextGetStringAtOffset, "") != 0 ||
+			caller.countMethod(ATSPITextGetText, "") != 0 ||
+			caller.countMethod(ATSPITextGetRangeExtents, "") != 0 ||
+			caller.countMethod(dbusPropertiesGetMethod, atspiTextCaretOffset) != 0 {
+			t.Fatalf("password node issued forbidden text D-Bus calls: %+v", caller.recorded())
+		}
+	})
+
+	t.Run("IncludeText false skips VisibleText D-Bus calls", func(t *testing.T) {
+		id := NewObjectID(":1.51", "/org/doc/node")
+		caller := newFakeVisibleTextCaller(t, id, fakeVisibleTextNode{
+			role:     ATSPIRoleParagraph,
+			roleName: "paragraph",
+			states:   states,
+			ifaces:   ifaces,
+			bounds:   Rectangle{X: 0, Y: 0, Width: 120, Height: 20},
+			text:     "Hello world",
+			caret:    2,
+		})
+		fetcher, _ := newSnapshotTestFetcher(t, caller)
+		adapter := NewGoSnapshotNodeFetcher(fetcher)
+
+		data, err := adapter.FetchNode(context.Background(), id, GoCaptureOptions{
+			Root:         id,
+			Document:     true,
+			DocumentText: false,
+		})
+		if err != nil {
+			t.Fatalf("FetchNode failed: %v", err)
+		}
+		if data.Text.Known || len(data.Text.Ranges) != 0 || data.Text.CaretKnown {
+			t.Fatalf("expected empty VisibleText when IncludeText=false, got %+v", data.Text)
+		}
+		if caller.countMethod(ATSPITextGetStringAtOffset, "") != 0 ||
+			caller.countMethod(ATSPITextGetRangeExtents, "") != 0 ||
+			caller.countMethod(dbusPropertiesGetMethod, atspiTextCaretOffset) != 0 {
+			t.Fatalf("IncludeText=false issued VisibleText D-Bus calls: %+v", caller.recorded())
+		}
+	})
+
+	t.Run("CharacterCount zero skips VisibleText D-Bus calls", func(t *testing.T) {
+		id := NewObjectID(":1.52", "/org/gtk/empty")
+		caller := newFakeVisibleTextCaller(t, id, fakeVisibleTextNode{
+			role:     ATSPIRoleLabel,
+			roleName: "label",
+			states:   states,
+			ifaces:   ifaces,
+			bounds:   Rectangle{X: 0, Y: 0, Width: 120, Height: 20},
+			text:     "",
+		})
+		fetcher, _ := newSnapshotTestFetcher(t, caller)
+		adapter := NewGoSnapshotNodeFetcher(fetcher)
+
+		data, err := adapter.FetchNode(context.Background(), id, GoCaptureOptions{
+			Root:          id,
+			ReviewBusName: id.BusName,
+		})
+		if err != nil {
+			t.Fatalf("FetchNode failed: %v", err)
+		}
+		if data.Text.Known || len(data.Text.Ranges) != 0 || data.Text.CaretKnown {
+			t.Fatalf("expected empty VisibleText for empty node, got %+v", data.Text)
+		}
+		if caller.countMethod(ATSPITextGetStringAtOffset, "") != 0 ||
+			caller.countMethod(ATSPITextGetRangeExtents, "") != 0 ||
+			caller.countMethod(dbusPropertiesGetMethod, atspiTextCaretOffset) != 0 {
+			t.Fatalf("empty text node issued VisibleText D-Bus calls: %+v", caller.recorded())
+		}
+	})
+}
+
+func TestGoCaptureVisibleTextLargeTerminalAndProviderErrorAndCancel(t *testing.T) {
+	states := encodeTestStateWords(ATSPIStateVisible, ATSPIStateShowing, ATSPIStateSensitive)
+	ifaces := []string{ATSPIAccessibleIface, ATSPIComponentIface, ATSPITextIface}
+
+	t.Run("large terminal caps cleanly with Limited true", func(t *testing.T) {
+		id := NewObjectID(":1.60", "/org/vte/large")
+		const bigCount = maxReviewCharacters + 10000
+		caller := newFakeVisibleTextCaller(t, id, fakeVisibleTextNode{
+			role:      ATSPIRoleTerminal,
+			roleName:  "terminal",
+			states:    states,
+			ifaces:    ifaces,
+			bounds:    Rectangle{X: 0, Y: 0, Width: 800, Height: 600},
+			charCount: bigCount,
+			text:      strings.Repeat("a", 16), // handled via special GetText below
+			extErr:    dbus.Error{Name: "org.freedesktop.DBus.Error.NotSupported"},
+			lineErr:   dbus.Error{Name: "org.freedesktop.DBus.Error.NotSupported"},
+		})
+		origHandle := caller.handle
+		caller.handle = func(ctx context.Context, call DBusCall) ([]any, error) {
+			if call.Method == ATSPITextGetText {
+				return []any{"x"}, nil
+			}
+			return origHandle(ctx, call)
+		}
+		fetcher, _ := newSnapshotTestFetcher(t, caller)
+		adapter := NewGoSnapshotNodeFetcher(fetcher)
+
+		data, err := adapter.FetchNode(context.Background(), id, GoCaptureOptions{
+			Root:          id,
+			ReviewBusName: id.BusName,
+		})
+		if err != nil {
+			t.Fatalf("FetchNode failed on large terminal: %v", err)
+		}
+		if !data.Text.Limited || data.Text.Known || data.Text.Issue == "" {
+			t.Fatalf("expected Limited=true with Issue, got %+v", data.Text)
+		}
+		if len(data.Text.Ranges) != 0 {
+			t.Fatalf("expected no partial ranges on limited capture, got %+v", data.Text.Ranges)
+		}
+		if !data.Text.valid(data.Geometry) {
+			t.Fatalf("limited VisibleText failed validation: %+v", data.Text)
+		}
+	})
+
+	t.Run("optional text range error sets Limited without failing node capture", func(t *testing.T) {
+		id := NewObjectID(":1.61", "/org/gtk/broken")
+		caller := newFakeVisibleTextCaller(t, id, fakeVisibleTextNode{
+			role:     ATSPIRoleLabel,
+			roleName: "label",
+			states:   states,
+			ifaces:   ifaces,
+			bounds:   Rectangle{X: 0, Y: 0, Width: 100, Height: 20},
+			text:     "Some text",
+			lineErr:  dbus.Error{Name: "org.freedesktop.DBus.Error.Failed", Body: []any{"boom"}},
+		})
+		fetcher, _ := newSnapshotTestFetcher(t, caller)
+		adapter := NewGoSnapshotNodeFetcher(fetcher)
+
+		data, err := adapter.FetchNode(context.Background(), id, GoCaptureOptions{
+			Root:          id,
+			ReviewBusName: id.BusName,
+		})
+		if err != nil {
+			t.Fatalf("FetchNode must not fail on optional text error: %v", err)
+		}
+		if !data.Text.Limited || data.Text.Issue != TextProviderFailure || data.Text.Known {
+			t.Fatalf("expected Limited=true Issue=TextProviderFailure, got %+v", data.Text)
+		}
+		if !data.Text.valid(data.Geometry) {
+			t.Fatalf("failed VisibleText failed validation: %+v", data.Text)
+		}
+	})
+
+	t.Run("context cancellation during text capture returns ctx error", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		id := NewObjectID(":1.62", "/org/gtk/cancel")
+		caller := newFakeVisibleTextCaller(t, id, fakeVisibleTextNode{
+			role:     ATSPIRoleLabel,
+			roleName: "label",
+			states:   states,
+			ifaces:   ifaces,
+			bounds:   Rectangle{X: 0, Y: 0, Width: 100, Height: 20},
+			text:     "Cancel me",
+			onTextOp: func(string) {
+				cancel()
+			},
+		})
+		fetcher, _ := newSnapshotTestFetcher(t, caller)
+		adapter := NewGoSnapshotNodeFetcher(fetcher)
+
+		_, err := adapter.FetchNode(ctx, id, GoCaptureOptions{
+			Root:          id,
+			ReviewBusName: id.BusName,
+		})
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("err = %v, want context.Canceled", err)
+		}
+	})
 }

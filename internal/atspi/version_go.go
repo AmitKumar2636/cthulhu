@@ -32,8 +32,14 @@ import (
 )
 
 // defaultPureGoATSPIVersion is the pure-Go AT-SPI2 protocol baseline fallback
-// returned when no AT_SPI_BUS_ADDRESS is active in the environment (whereas
-// libatspi reports its linked library patch version).
+// used when no AT_SPI_BUS_ADDRESS is active or when the registry does not
+// expose a string "Version" triple. Unlike the cgo backend (which reports
+// libatspi's linked library patch version), pure-Go speaks D-Bus directly, and
+// live AT-SPI2 registries (e.g. MATE) do not implement
+// org.freedesktop.DBus.Properties.Get("org.a11y.atspi.Registry", "Version")
+// (returning UnknownMethod) — their introspection XML exposes only
+// `readonly u version;` (the interface spec version, not a library patch
+// triple such as "2.62.2").
 const (
 	defaultPureGoATSPIVersion = "2.62.0"
 	atspiVersionQueryTimeout  = 250 * time.Millisecond
@@ -45,18 +51,20 @@ var (
 )
 
 // pureGoBaselineVersion returns the pure-Go AT-SPI2 protocol baseline fallback
-// used when no AT_SPI_BUS_ADDRESS is active (whereas libatspi reports its
+// used when no AT_SPI_BUS_ADDRESS is active or the registry does not expose a
+// major.minor.micro string Version property (whereas libatspi reports its
 // linked library patch version).
 func pureGoBaselineVersion() string {
 	return defaultPureGoATSPIVersion
 }
 
 // Version returns the AT-SPI version as a numeric major.minor.micro triple.
-// When AT_SPI_BUS_ADDRESS is already set in the environment, it performs a
-// single short, bounded query directly against that bus address without calling
-// org.a11y.Bus.GetAddress or triggering auto-activation of org.a11y.Bus.
-// Otherwise it returns defaultPureGoATSPIVersion immediately with zero D-Bus
-// traffic.
+// It is strictly non-activating: it never dials the session bus and never calls
+// org.a11y.Bus.GetAddress. When AT_SPI_BUS_ADDRESS is already set in the
+// environment, it performs a single short, bounded query directly against that
+// bus address and falls back to defaultPureGoATSPIVersion on any error or when
+// the registry does not expose a string "Version" triple. Otherwise it returns
+// defaultPureGoATSPIVersion immediately with zero D-Bus traffic.
 func Version() string {
 	pureGoVersionOnce.Do(func() {
 		pureGoVersionCached = detectPureGoATSPIVersion()
@@ -109,8 +117,14 @@ func queryRegistryVersion(ctx context.Context, caller DBusCaller) (string, bool)
 		Args:    []any{ATSPIRegistryIface, "Version"},
 	})
 	if err != nil || len(values) != 1 {
+		// Live AT-SPI2 registries (e.g. MATE) return
+		// org.freedesktop.DBus.Error.UnknownMethod for
+		// Properties.Get("org.a11y.atspi.Registry", "Version") because they
+		// expose only `readonly u version;` (interface spec version), not a
+		// library patch version string. Return absent cleanly without logging.
 		return "", false
 	}
+	// Reject non-string values such as the uint32 interface spec version (`u`).
 	raw, ok := unwrapVariant(values[0]).(string)
 	if !ok {
 		return "", false

@@ -410,14 +410,117 @@ func TestDecodeCacheItemsValid(t *testing.T) {
 	}
 }
 
+func TestDecodeCacheItemsLegacyNineField(t *testing.T) {
+	childOne := []any{":1.18", dbus.ObjectPath("/org/a11y/atspi/accessible/child1")}
+	childTwo := []any{":1.18", dbus.ObjectPath("/org/a11y/atspi/accessible/child2")}
+	legacyAnyChildren := []any{
+		[]any{":1.18", dbus.ObjectPath("/org/a11y/atspi/accessible/root")},
+		[]any{":1.18", dbus.ObjectPath("/org/a11y/atspi/accessible/root")},
+		[]any{"", dbus.ObjectPath("/org/a11y/atspi/null")},
+		[]any{childOne, childTwo},
+		[]string{"org.a11y.atspi.Accessible", "org.a11y.atspi.Application"},
+		"kdeconnect.daemon",
+		uint32(75),
+		"KDE Connect",
+		[]uint32{1, 4},
+	}
+	legacyMatrixChildren := []any{
+		[]any{":1.18", dbus.ObjectPath("/org/a11y/atspi/accessible/menu")},
+		[]any{":1.18", dbus.ObjectPath("/org/a11y/atspi/accessible/root")},
+		[]any{":1.18", dbus.ObjectPath("/org/a11y/atspi/accessible/root")},
+		[][]any{childOne},
+		[]string{"org.a11y.atspi.Accessible"},
+		"Menu",
+		uint32(32),
+		"",
+		[]uint32{},
+	}
+	legacyEmptyChildren := []any{
+		[]any{":1.18", dbus.ObjectPath("/org/a11y/atspi/accessible/leaf")},
+		[]any{":1.18", dbus.ObjectPath("/org/a11y/atspi/accessible/root")},
+		[]any{":1.18", dbus.ObjectPath("/org/a11y/atspi/accessible/menu")},
+		[][]any{},
+		[]string{},
+		"Leaf",
+		uint32(43),
+		"",
+		[]uint32{},
+	}
+	items, err := DecodeCacheItems([]any{legacyAnyChildren, legacyMatrixChildren, legacyEmptyChildren})
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []CacheItem{
+		{
+			Object:        DBusObjRef{BusName: ":1.18", Path: "/org/a11y/atspi/accessible/root"},
+			Application:   DBusObjRef{BusName: ":1.18", Path: "/org/a11y/atspi/accessible/root"},
+			Parent:        DBusObjRef{BusName: "", Path: "/org/a11y/atspi/null"},
+			IndexInParent: -1,
+			ChildCount:    2,
+			Children: []DBusObjRef{
+				{BusName: ":1.18", Path: "/org/a11y/atspi/accessible/child1"},
+				{BusName: ":1.18", Path: "/org/a11y/atspi/accessible/child2"},
+			},
+			Interfaces:  []string{"org.a11y.atspi.Accessible", "org.a11y.atspi.Application"},
+			Name:        "kdeconnect.daemon",
+			Role:        75,
+			Description: "KDE Connect",
+			States:      []uint32{1, 4},
+		},
+		{
+			Object:        DBusObjRef{BusName: ":1.18", Path: "/org/a11y/atspi/accessible/menu"},
+			Application:   DBusObjRef{BusName: ":1.18", Path: "/org/a11y/atspi/accessible/root"},
+			Parent:        DBusObjRef{BusName: ":1.18", Path: "/org/a11y/atspi/accessible/root"},
+			IndexInParent: -1,
+			ChildCount:    1,
+			Children: []DBusObjRef{
+				{BusName: ":1.18", Path: "/org/a11y/atspi/accessible/child1"},
+			},
+			Interfaces:  []string{"org.a11y.atspi.Accessible"},
+			Name:        "Menu",
+			Role:        32,
+			Description: "",
+			States:      []uint32{},
+		},
+		{
+			Object:        DBusObjRef{BusName: ":1.18", Path: "/org/a11y/atspi/accessible/leaf"},
+			Application:   DBusObjRef{BusName: ":1.18", Path: "/org/a11y/atspi/accessible/root"},
+			Parent:        DBusObjRef{BusName: ":1.18", Path: "/org/a11y/atspi/accessible/menu"},
+			IndexInParent: -1,
+			ChildCount:    0,
+			Children:      []DBusObjRef{},
+			Interfaces:    []string{},
+			Name:          "Leaf",
+			Role:          43,
+			Description:   "",
+			States:        []uint32{},
+		},
+	}
+	if !reflect.DeepEqual(items, want) {
+		t.Fatalf("DecodeCacheItems(9-field) = %#v, want %#v", items, want)
+	}
+	wrapped, err := DecodeCacheItems([]any{legacyAnyChildren})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(wrapped) != 1 || !reflect.DeepEqual(wrapped[0], want[0]) {
+		t.Fatalf("wrapped 9-field item = %#v, want %#v", wrapped, want[0])
+	}
+}
+
 func TestDecodeCacheItemsMalformed(t *testing.T) {
 	cases := []struct {
 		name string
 		raw  []any
 	}{
 		{"item not tuple", []any{"bad"}},
-		{"too few fields", []any{validCacheItemTuple()[:9]}},
+		{"too few fields", []any{validCacheItemTuple()[:8]}},
+		{"nine fields with int index", []any{validCacheItemTuple()[:9]}},
 		{"too many fields", []any{append(validCacheItemTuple(), nil)}},
+		{"legacy child not tuple", []any{replaceLegacyCacheField(3, []any{"bad"})}},
+		{"legacy child wrong arity", []any{replaceLegacyCacheField(3, [][]any{{":1.18"}})}},
+		{"legacy interfaces type", []any{replaceLegacyCacheField(4, []any{"x"})}},
+		{"legacy states type", []any{replaceLegacyCacheField(8, []int{1, 2})}},
 		{"object not tuple", []any{replaceCacheField(0, "bad")}},
 		{"object wrong arity", []any{replaceCacheField(0, []any{":1.2"})}},
 		{"object bus name type", []any{replaceCacheField(0, []any{int32(1), dbus.ObjectPath("/x")})}},
@@ -452,6 +555,22 @@ func replaceCacheField(index int, value any) []any {
 	return fields
 }
 
+func replaceLegacyCacheField(index int, value any) []any {
+	fields := []any{
+		[]any{":1.18", dbus.ObjectPath("/org/a11y/atspi/accessible/root")},
+		[]any{":1.18", dbus.ObjectPath("/org/a11y/atspi/accessible/root")},
+		[]any{":1.18", dbus.ObjectPath("/org/a11y/atspi/accessible/root")},
+		[][]any{{":1.18", dbus.ObjectPath("/org/a11y/atspi/accessible/child")}},
+		[]string{"org.a11y.atspi.Accessible"},
+		"Legacy",
+		uint32(75),
+		"Legacy item",
+		[]uint32{1},
+	}
+	fields[index] = value
+	return fields
+}
+
 func TestDialP2PRejectsEmptyAddress(t *testing.T) {
 	for _, address := range []string{"", "   "} {
 		conn, err := DialP2P(context.Background(), address)
@@ -478,5 +597,36 @@ func TestDialP2PHonorsCanceledContext(t *testing.T) {
 	}
 	if !errors.Is(err, context.Canceled) {
 		t.Fatalf("DialP2P error = %v, want context.Canceled", err)
+	}
+}
+
+func TestDialP2PConnectionSurvivesContextCancel(t *testing.T) {
+	address := startTestDBusDaemon(t)
+	dialCtx, cancelDial := context.WithTimeout(context.Background(), 5*time.Second)
+	conn, err := DialP2P(dialCtx, address)
+	if err != nil {
+		cancelDial()
+		t.Fatalf("DialP2P failed: %v", err)
+	}
+	t.Cleanup(func() { _ = conn.Close() })
+
+	// Cancel the dial context immediately as discoverRoute does after dialing.
+	cancelDial()
+	time.Sleep(25 * time.Millisecond)
+
+	if !conn.Connected() {
+		t.Fatal("DialP2P connection closed after dial context was canceled")
+	}
+	if err := conn.Hello(); err != nil {
+		t.Fatalf("Hello failed after dial context cancellation: %v", err)
+	}
+	callCtx, cancelCall := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancelCall()
+	var names []string
+	if err := conn.BusObject().CallWithContext(callCtx, "org.freedesktop.DBus.ListNames", 0).Store(&names); err != nil {
+		t.Fatalf("ListNames failed after dial context cancellation: %v", err)
+	}
+	if len(names) == 0 {
+		t.Fatal("ListNames returned empty list")
 	}
 }

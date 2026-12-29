@@ -62,6 +62,9 @@ type ProviderRoute struct {
 	PrivateAddress string
 }
 
+// providerDialFunc dials a provider's private bus. ctx bounds only the dial
+// and handshake; canceling ctx after a successful return must not close the
+// returned caller.
 type providerDialFunc func(ctx context.Context, address string) (DBusCaller, func() error, error)
 
 type providerRecord struct {
@@ -99,6 +102,16 @@ type ProviderRegistry struct {
 	now          func() time.Time
 	lookupEnv    func(string) (string, bool)
 	closed       bool
+}
+
+func (registry *ProviderRegistry) sharedCaller() DBusCaller {
+	if registry == nil {
+		return nil
+	}
+	registry.mu.Lock()
+	shared := registry.shared
+	registry.mu.Unlock()
+	return shared
 }
 
 // NewProviderRegistry creates a provider registry that falls back to shared
@@ -513,8 +526,8 @@ func (registry *ProviderRegistry) discoverRoute(ctx context.Context, busName str
 			kind = DBusErrorUnanswered
 		}
 		switch kind {
-		case DBusErrorUnsupported:
-			// Providers without private-bus support stay on the shared bus.
+		case DBusErrorUnsupported, DBusErrorObjectMissing:
+			// Providers without private-bus support or a root object stay on the shared bus.
 			return fallback, nil, nil
 		case DBusErrorMalformed:
 			return ProviderRoute{}, nil, WrapDBusError(err)

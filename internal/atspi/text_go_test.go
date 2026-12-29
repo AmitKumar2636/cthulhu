@@ -53,10 +53,21 @@ func TestGoTextCoreMethods(t *testing.T) {
 	caller := &fakeGoTextCaller{
 		handler: func(ctx context.Context, call DBusCall) ([]any, error) {
 			switch call.Method {
-			case ATSPITextGetCharacterCount:
-				return []any{int32(12)}, nil
-			case ATSPITextGetCaretOffset:
-				return []any{int32(5)}, nil
+			case ATSPITextGetCharacterCount, ATSPITextGetCaretOffset:
+				t.Errorf("legacy method %s must not be called; use Properties.Get", call.Method)
+				return nil, fmt.Errorf("legacy method %s", call.Method)
+			case dbusPropertiesGetMethod:
+				if len(call.Args) != 2 || call.Args[0] != ATSPITextIface {
+					return nil, fmt.Errorf("unexpected Properties.Get args %v", call.Args)
+				}
+				switch call.Args[1] {
+				case atspiTextCharacterCount:
+					return []any{dbus.MakeVariant(int32(12))}, nil
+				case atspiTextCaretOffset:
+					return []any{dbus.MakeVariant(int32(5))}, nil
+				default:
+					return nil, fmt.Errorf("unexpected Text property %v", call.Args[1])
+				}
 			case ATSPITextSetCaretOffset:
 				if call.Args[0].(int32) != 7 {
 					return nil, fmt.Errorf("unexpected caret %v", call.Args[0])
@@ -145,8 +156,14 @@ func TestGoTextRegistryRouting(t *testing.T) {
 			switch call.Method {
 			case ATSPIApplicationBusAddress:
 				return []any{""}, nil
-			case ATSPITextGetCharacterCount:
-				return []any{int32(3)}, nil
+			case ATSPITextGetCharacterCount, ATSPITextGetCaretOffset:
+				t.Errorf("legacy method %s must not be called; use Properties.Get", call.Method)
+				return nil, fmt.Errorf("legacy method %s", call.Method)
+			case dbusPropertiesGetMethod:
+				if len(call.Args) == 2 && call.Args[0] == ATSPITextIface && call.Args[1] == atspiTextCharacterCount {
+					return []any{dbus.MakeVariant(int32(3))}, nil
+				}
+				return nil, fmt.Errorf("unexpected Properties.Get args %v", call.Args)
 			case ATSPITextGetText:
 				return []any{"abc"}, nil
 			default:
@@ -227,8 +244,14 @@ func TestGoTextChromiumEndOfTextRetry(t *testing.T) {
 				caller := &fakeGoTextCaller{
 					handler: func(ctx context.Context, call DBusCall) ([]any, error) {
 						switch call.Method {
-						case ATSPITextGetCharacterCount:
-							return []any{tc.count}, nil
+						case ATSPITextGetCharacterCount, ATSPITextGetCaretOffset:
+							t.Errorf("legacy method %s must not be called; use Properties.Get", call.Method)
+							return nil, fmt.Errorf("legacy method %s", call.Method)
+						case dbusPropertiesGetMethod:
+							if len(call.Args) == 2 && call.Args[0] == ATSPITextIface && call.Args[1] == atspiTextCharacterCount {
+								return []any{dbus.MakeVariant(tc.count)}, nil
+							}
+							return nil, fmt.Errorf("unexpected Properties.Get args %v", call.Args)
 						case method:
 							off := call.Args[0].(int32)
 							queryOffsets = append(queryOffsets, off)
@@ -419,19 +442,35 @@ func TestGoTextLineAtCaretAndBatchCancellation(t *testing.T) {
 			switch id {
 			case idTrailingNL:
 				switch call.Method {
-				case ATSPITextGetCharacterCount:
-					return []any{int32(6)}, nil
-				case ATSPITextGetCaretOffset:
-					return []any{int32(6)}, nil
+				case ATSPITextGetCharacterCount, ATSPITextGetCaretOffset:
+					t.Errorf("legacy method %s must not be called; use Properties.Get", call.Method)
+					return nil, fmt.Errorf("legacy method %s", call.Method)
+				case dbusPropertiesGetMethod:
+					if len(call.Args) == 2 && call.Args[0] == ATSPITextIface {
+						switch call.Args[1] {
+						case atspiTextCharacterCount:
+							return []any{dbus.MakeVariant(int32(6))}, nil
+						case atspiTextCaretOffset:
+							return []any{dbus.MakeVariant(int32(6))}, nil
+						}
+					}
 				case ATSPITextGetText:
 					return []any{"\n"}, nil
 				}
 			case idEllipsis:
 				switch call.Method {
-				case ATSPITextGetCharacterCount:
-					return []any{int32(10)}, nil
-				case ATSPITextGetCaretOffset:
-					return []any{int32(9)}, nil
+				case ATSPITextGetCharacterCount, ATSPITextGetCaretOffset:
+					t.Errorf("legacy method %s must not be called; use Properties.Get", call.Method)
+					return nil, fmt.Errorf("legacy method %s", call.Method)
+				case dbusPropertiesGetMethod:
+					if len(call.Args) == 2 && call.Args[0] == ATSPITextIface {
+						switch call.Args[1] {
+						case atspiTextCharacterCount:
+							return []any{dbus.MakeVariant(int32(10))}, nil
+						case atspiTextCaretOffset:
+							return []any{dbus.MakeVariant(int32(9))}, nil
+						}
+					}
 				case ATSPITextGetCharacterAtOffset:
 					return []any{int32(goTextEllipsisRune)}, nil
 				case ATSPITextGetText:
@@ -441,10 +480,18 @@ func TestGoTextLineAtCaretAndBatchCancellation(t *testing.T) {
 				}
 			case idNormal:
 				switch call.Method {
-				case ATSPITextGetCharacterCount:
-					return []any{int32(5)}, nil
-				case ATSPITextGetCaretOffset:
-					return []any{int32(2)}, nil
+				case ATSPITextGetCharacterCount, ATSPITextGetCaretOffset:
+					t.Errorf("legacy method %s must not be called; use Properties.Get", call.Method)
+					return nil, fmt.Errorf("legacy method %s", call.Method)
+				case dbusPropertiesGetMethod:
+					if len(call.Args) == 2 && call.Args[0] == ATSPITextIface {
+						switch call.Args[1] {
+						case atspiTextCharacterCount:
+							return []any{dbus.MakeVariant(int32(5))}, nil
+						case atspiTextCaretOffset:
+							return []any{dbus.MakeVariant(int32(2))}, nil
+						}
+					}
 				case ATSPITextGetCharacterAtOffset:
 					return []any{int32('o')}, nil
 				case ATSPITextGetStringAtOffset:
@@ -529,8 +576,14 @@ func TestGoTextErrorClassificationAndRace(t *testing.T) {
 	client := NewGoTextClientWithCaller(&fakeGoTextCaller{
 		handler: func(ctx context.Context, call DBusCall) ([]any, error) {
 			switch call.Method {
-			case ATSPITextGetCharacterCount:
-				return []any{int32(4)}, nil
+			case ATSPITextGetCharacterCount, ATSPITextGetCaretOffset:
+				t.Errorf("legacy method %s must not be called; use Properties.Get", call.Method)
+				return nil, fmt.Errorf("legacy method %s", call.Method)
+			case dbusPropertiesGetMethod:
+				if len(call.Args) == 2 && call.Args[0] == ATSPITextIface && call.Args[1] == atspiTextCharacterCount {
+					return []any{dbus.MakeVariant(int32(4))}, nil
+				}
+				return nil, fmt.Errorf("unexpected Properties.Get args %v", call.Args)
 			case ATSPITextGetText:
 				return []any{strings.Repeat("x", 4)}, nil
 			default:

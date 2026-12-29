@@ -26,6 +26,8 @@ const (
 	atspiHyperlinkGetObject  = ATSPIHyperlinkIface + ".GetObject"
 	atspiHyperlinkStartIndex = "StartIndex"
 	atspiHyperlinkEndIndex   = "EndIndex"
+	atspiTextCharacterCount  = "CharacterCount"
+	atspiTextCaretOffset     = "CaretOffset"
 	goTextEllipsisRune       = '\u2026'
 	goTextEllipsisBackWindow = 4095
 )
@@ -155,13 +157,13 @@ func (c *GoTextClient) call(ctx context.Context, id ObjectID, method string, arg
 	return values, nil
 }
 
-// GetCharacterCount returns Text.GetCharacterCount for id.
+// GetCharacterCount returns the Text.CharacterCount property for id.
 func (c *GoTextClient) GetCharacterCount(ctx context.Context, id ObjectID) (int, error) {
-	values, err := c.call(ctx, id, ATSPITextGetCharacterCount)
+	values, err := c.call(ctx, id, dbusPropertiesGetMethod, ATSPITextIface, atspiTextCharacterCount)
 	if err != nil {
 		return 0, err
 	}
-	count, err := goTextDecodeInt32Reply(values, "character count")
+	count, err := goTextDecodeInt32Prop(values, "character count")
 	if err != nil {
 		return 0, err
 	}
@@ -171,13 +173,13 @@ func (c *GoTextClient) GetCharacterCount(ctx context.Context, id ObjectID) (int,
 	return int(count), nil
 }
 
-// GetCaretOffset returns Text.GetCaretOffset for id.
+// GetCaretOffset returns the Text.CaretOffset property for id.
 func (c *GoTextClient) GetCaretOffset(ctx context.Context, id ObjectID) (int, error) {
-	values, err := c.call(ctx, id, ATSPITextGetCaretOffset)
+	values, err := c.call(ctx, id, dbusPropertiesGetMethod, ATSPITextIface, atspiTextCaretOffset)
 	if err != nil {
 		return 0, err
 	}
-	offset, err := goTextDecodeInt32Reply(values, "caret offset")
+	offset, err := goTextDecodeInt32Prop(values, "caret offset")
 	if err != nil {
 		return 0, err
 	}

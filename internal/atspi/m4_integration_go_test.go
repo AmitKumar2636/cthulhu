@@ -147,6 +147,8 @@ func TestGoAdapterM4Integration(t *testing.T) {
 				return []any{dbus.MakeVariant(int32(2))}, nil
 			case iface == ATSPITableIface && prop == "NColumns":
 				return []any{dbus.MakeVariant(int32(3))}, nil
+			case iface == ATSPITextIface && prop == atspiTextCharacterCount:
+				return []any{dbus.MakeVariant(int32(11))}, nil
 			case iface == ATSPIValueIface:
 				return nil, dbus.Error{Name: "org.freedesktop.DBus.Error.UnknownInterface"}
 			}
@@ -166,8 +168,8 @@ func TestGoAdapterM4Integration(t *testing.T) {
 				}
 			}
 			return []any{sample}, nil
-		case ATSPITextGetCharacterCount:
-			return []any{int32(11)}, nil
+		case ATSPITextGetCharacterCount, ATSPITextGetCaretOffset:
+			t.Fatalf("legacy method %s must not be called; use Properties.Get", call.Method)
 		case ATSPIDocumentGetLocale:
 			return []any{"en-US"}, nil
 		case atspiActionGetNameMethod:

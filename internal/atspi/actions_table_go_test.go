@@ -264,7 +264,7 @@ func TestGoActionDoPreferredActionChromiumLabelledAnchorRule(t *testing.T) {
 	})
 
 	t.Run("anchor without passive clickAncestor child is not activated", func(t *testing.T) {
-		caller := makeCaller(ATSPIRoleStatic, []uint32{ATSPIStateFocusable}, "clickAncestor")
+		caller := makeCaller(ATSPIRoleStatic, encodeTestStateWords(ATSPIStateFocusable), "clickAncestor")
 		_, err := NewGoActionClient(caller).DoPreferredAction(context.Background(), id, Snapshot{Role: "link", HTMLTag: "a"})
 		if !errors.Is(err, ErrNoPreferredAction) {
 			t.Fatalf("err = %v, want ErrNoPreferredAction", err)
@@ -275,7 +275,7 @@ func TestGoActionDoPreferredActionChromiumLabelledAnchorRule(t *testing.T) {
 	})
 
 	t.Run("labelled anchor with passive clickAncestor child activates doDefault", func(t *testing.T) {
-		caller := makeCaller(ATSPIRoleStatic, []uint32{ATSPIStateShowing}, "clickAncestor")
+		caller := makeCaller(ATSPIRoleStatic, encodeTestStateWords(ATSPIStateShowing), "clickAncestor")
 		got, err := NewGoActionClient(caller).DoPreferredAction(context.Background(), id, Snapshot{Role: "link", HTMLTag: "a"})
 		if err != nil {
 			t.Fatalf("DoPreferredAction failed: %v", err)

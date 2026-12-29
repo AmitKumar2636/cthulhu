@@ -41,7 +41,7 @@ func TestGoPipelineEndToEnd(t *testing.T) {
 		nodes   = make(map[string]fakeIntegrationNode)
 		fetches = make(map[string]int)
 	)
-	baseStates := []uint32{ATSPIStateVisible, ATSPIStateShowing, ATSPIStateSensitive}
+	baseStates := encodeTestStateWords(ATSPIStateVisible, ATSPIStateShowing, ATSPIStateSensitive)
 	nodes[docID.Path] = fakeIntegrationNode{
 		role:     ATSPIRoleDocumentWeb,
 		roleName: "document web",
@@ -82,16 +82,22 @@ func TestGoPipelineEndToEnd(t *testing.T) {
 			}
 			switch call.Method {
 			case dbusPropertiesGetMethod:
+				iface, _ := call.Args[0].(string)
 				prop, _ := call.Args[1].(string)
-				switch prop {
-				case "Name":
-					return []any{dbus.MakeVariant(node.name)}, nil
-				case "Description":
-					return []any{dbus.MakeVariant("")}, nil
-				case "ChildCount":
-					return []any{dbus.MakeVariant(int32(len(node.children)))}, nil
-				case "Parent":
-					return []any{dbus.MakeVariant([]any{bus, dbus.ObjectPath(ATSPIRootPath)})}, nil
+				if iface == ATSPITextIface && prop == atspiTextCharacterCount {
+					return []any{dbus.MakeVariant(int32(utf8.RuneCountInString(node.text)))}, nil
+				}
+				if iface == ATSPIAccessibleIface {
+					switch prop {
+					case "Name":
+						return []any{dbus.MakeVariant(node.name)}, nil
+					case "Description":
+						return []any{dbus.MakeVariant("")}, nil
+					case "ChildCount":
+						return []any{dbus.MakeVariant(int32(len(node.children)))}, nil
+					case "Parent":
+						return []any{dbus.MakeVariant([]any{bus, dbus.ObjectPath(ATSPIRootPath)})}, nil
+					}
 				}
 			case ATSPIAccessibleGetRole:
 				return []any{node.role}, nil
@@ -109,8 +115,8 @@ func TestGoPipelineEndToEnd(t *testing.T) {
 					out = append(out, []any{child.BusName, dbus.ObjectPath(child.Path)})
 				}
 				return []any{out}, nil
-			case ATSPITextGetCharacterCount:
-				return []any{int32(utf8.RuneCountInString(node.text))}, nil
+			case ATSPITextGetCharacterCount, ATSPITextGetCaretOffset:
+				t.Fatalf("legacy method %s must not be called; use Properties.Get", call.Method)
 			case ATSPITextGetText:
 				return []any{node.text}, nil
 			}
@@ -237,7 +243,7 @@ func TestGoPipelineEndToEnd(t *testing.T) {
 		nodes[docID.Path] = fakeIntegrationNode{
 			role:     ATSPIRoleDocumentWeb,
 			roleName: "document web",
-			states:   []uint32{ATSPIStateDefunct},
+			states:   encodeTestStateWords(ATSPIStateDefunct),
 			ifaces:   []string{ATSPIAccessibleIface, ATSPIDocumentIface},
 		}
 		mu.Unlock()

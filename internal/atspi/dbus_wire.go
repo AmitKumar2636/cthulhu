@@ -794,26 +794,28 @@ type ATSPITextAttributeRun struct {
 }
 
 // ATSPIStateSet is a bitset of AT-SPI state values. It supports state indices
-// up to 63; the current AT-SPI protocol defines values 0..43.
+// up to 127 across four 32-bit wire words; the current AT-SPI protocol defines
+// values 0..43 across the first two words ([low32, high32]).
 type ATSPIStateSet struct {
 	words [2]uint64
 }
 
-// NewATSPIStateSet builds a state set from the []uint32 returned by
-// Accessible.GetState.
-func NewATSPIStateSet(states []uint32) ATSPIStateSet {
+// NewATSPIStateSet builds a state set from the au bitmask words ([low32,
+// high32]) returned by Accessible.GetState and Cache.GetItems. Word w, bit b
+// (0..31) corresponds to state index w*32 + b.
+func NewATSPIStateSet(words []uint32) ATSPIStateSet {
 	var set ATSPIStateSet
-	for _, state := range states {
-		set.set(state)
+	for w, word := range words {
+		if w >= len(set.words)*2 {
+			break
+		}
+		if w%2 == 0 {
+			set.words[w/2] |= uint64(word)
+		} else {
+			set.words[w/2] |= uint64(word) << 32
+		}
 	}
 	return set
-}
-
-func (set *ATSPIStateSet) set(state uint32) {
-	if state >= 128 {
-		return
-	}
-	set.words[state/64] |= 1 << (state % 64)
 }
 
 // Has reports whether state is set. Out-of-range or unknown state values
@@ -1179,7 +1181,7 @@ func DecodeAttributes(raw any) (map[string]string, error) {
 	}
 }
 
-// DecodeStateSet decodes an au state bitset.
+// DecodeStateSet decodes an au state bitmask ([low32, high32]).
 func DecodeStateSet(raw any) (ATSPIStateSet, error) {
 	if raw == nil {
 		return ATSPIStateSet{}, nil
@@ -1202,7 +1204,7 @@ func DecodeStateSet(raw any) (ATSPIStateSet, error) {
 	}
 }
 
-// DecodeStateSetValues decodes the single au return value of GetState.
+// DecodeStateSetValues decodes the single au bitmask return value of GetState.
 func DecodeStateSetValues(values []any) (ATSPIStateSet, error) {
 	if len(values) != 1 {
 		return ATSPIStateSet{}, fmt.Errorf("%w: state set reply has %d values, want 1", ErrWireMalformed, len(values))

@@ -65,7 +65,7 @@ func (f *fakeDocCaller) Call(ctx context.Context, call DBusCall) ([]any, error) 
 	case ATSPIAccessibleGetRoleName:
 		return []any{node.role}, nil
 	case ATSPIAccessibleGetState:
-		return []any{node.states}, nil
+		return encodeTestStateSet(node.states...), nil
 	case goDBusPropertiesGetMethod:
 		if len(call.Args) != 2 {
 			return nil, errors.New("bad Properties.Get args")

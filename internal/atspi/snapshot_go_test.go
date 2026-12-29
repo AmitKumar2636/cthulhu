@@ -111,7 +111,7 @@ func TestGoSnapshotCacheHitSkipsRedundantCalls(t *testing.T) {
 				Name:        "Submit",
 				Role:        ATSPIRoleButton,
 				Description: "Submit form",
-				States:      []uint32{ATSPIStateVisible, ATSPIStateShowing, ATSPIStateSensitive, ATSPIStateFocusable},
+				States:      encodeTestStateWords(ATSPIStateVisible, ATSPIStateShowing, ATSPIStateSensitive, ATSPIStateFocusable),
 			},
 			Fields: CacheFieldsAll,
 		}, true
@@ -209,7 +209,7 @@ func TestGoSnapshotCacheMissFullBatchedFetch(t *testing.T) {
 			case ATSPIAccessibleGetRoleName:
 				return []any{"table"}, nil
 			case ATSPIAccessibleGetState:
-				return []any{[]uint32{ATSPIStateVisible, ATSPIStateShowing}}, nil // Sensitive absent -> disabled!
+				return []any{encodeTestStateWords(ATSPIStateVisible, ATSPIStateShowing)}, nil // Sensitive absent -> disabled!
 			case ATSPIAccessibleGetAttributes:
 				return []any{map[string]string{
 					"tag":          "table",
@@ -281,7 +281,11 @@ func TestGoSnapshotPasswordRedactionAndTruncation(t *testing.T) {
 		handle: func(ctx context.Context, call DBusCall) ([]any, error) {
 			switch call.Method {
 			case dbusPropertiesGetMethod:
+				iface, _ := call.Args[0].(string)
 				prop, _ := call.Args[1].(string)
+				if iface == ATSPITextIface && (prop == atspiTextCharacterCount || prop == atspiTextCaretOffset) {
+					t.Fatalf("must not query text content on password field: %s.%s", iface, prop)
+				}
 				switch prop {
 				case "Name":
 					return []any{dbus.MakeVariant("  Password\n\tField  ")}, nil
@@ -297,14 +301,14 @@ func TestGoSnapshotPasswordRedactionAndTruncation(t *testing.T) {
 			case ATSPIAccessibleGetRoleName:
 				return []any{"password text"}, nil
 			case ATSPIAccessibleGetState:
-				return []any{[]uint32{ATSPIStateVisible, ATSPIStateEditable, ATSPIStateSensitive}}, nil
+				return []any{encodeTestStateWords(ATSPIStateVisible, ATSPIStateEditable, ATSPIStateSensitive)}, nil
 			case ATSPIAccessibleGetAttributes:
 				return []any{map[string]string{}}, nil
 			case ATSPIAccessibleGetInterfaces:
 				return []any{[]string{ATSPIAccessibleIface, ATSPITextIface, ATSPIValueIface}}, nil
 			case ATSPIAccessibleGetChildren:
 				return []any{[]any{}}, nil
-			case ATSPITextGetCharacterCount, ATSPITextGetText:
+			case ATSPITextGetCharacterCount, ATSPITextGetCaretOffset, ATSPITextGetText:
 				t.Fatalf("must not query text content on password field: %s", call.Method)
 			}
 			return nil, dbus.Error{Name: "org.freedesktop.DBus.Error.UnknownMethod"}
@@ -364,7 +368,7 @@ func TestGoSnapshotChromiumSupportsClickAndLiveAtomic(t *testing.T) {
 				case ATSPIAccessibleGetRoleName:
 					return []any{"static"}, nil
 				case ATSPIAccessibleGetState:
-					return []any{[]uint32{ATSPIStateVisible, ATSPIStateSensitive}}, nil
+					return []any{encodeTestStateWords(ATSPIStateVisible, ATSPIStateSensitive)}, nil
 				case ATSPIAccessibleGetAttributes:
 					return []any{map[string]string{
 						"container-live":   "polite",
@@ -433,7 +437,7 @@ func TestGoSnapshotChromiumSupportsClickAndLiveAtomic(t *testing.T) {
 					case ATSPIAccessibleGetRoleName:
 						return []any{"link"}, nil
 					case ATSPIAccessibleGetState:
-						return []any{[]uint32{ATSPIStateVisible, ATSPIStateSensitive, ATSPIStateFocusable}}, nil
+						return []any{encodeTestStateWords(ATSPIStateVisible, ATSPIStateSensitive, ATSPIStateFocusable)}, nil
 					case ATSPIAccessibleGetAttributes:
 						return []any{map[string]string{
 							"tag":            "a",
@@ -455,7 +459,7 @@ func TestGoSnapshotChromiumSupportsClickAndLiveAtomic(t *testing.T) {
 					case ATSPIAccessibleGetRole:
 						return []any{ATSPIRoleStatic}, nil
 					case ATSPIAccessibleGetState:
-						return []any{[]uint32{ATSPIStateVisible, ATSPIStateSensitive}}, nil
+						return []any{encodeTestStateWords(ATSPIStateVisible, ATSPIStateSensitive)}, nil
 					case dbusPropertiesGetMethod:
 						if call.Args[0] == ATSPIActionIface && call.Args[1] == "NActions" {
 							return []any{dbus.MakeVariant(int32(1))}, nil
@@ -492,31 +496,37 @@ func TestGoSnapshotUnnamedDocumentTextDigest(t *testing.T) {
 		handle: func(ctx context.Context, call DBusCall) ([]any, error) {
 			switch call.Method {
 			case dbusPropertiesGetMethod:
+				iface, _ := call.Args[0].(string)
 				prop, _ := call.Args[1].(string)
-				switch prop {
-				case "Name":
-					return []any{dbus.MakeVariant("")}, nil
-				case "Description":
-					return []any{dbus.MakeVariant("")}, nil
-				case "ChildCount":
-					return []any{dbus.MakeVariant(int32(0))}, nil
-				case "Parent":
-					return []any{dbus.MakeVariant([]any{bus, dbus.ObjectPath(ATSPIRootPath)})}, nil
+				if iface == ATSPITextIface && prop == atspiTextCharacterCount {
+					return []any{dbus.MakeVariant(int32(utf8.RuneCountInString(headingText)))}, nil
+				}
+				if iface == ATSPIAccessibleIface {
+					switch prop {
+					case "Name":
+						return []any{dbus.MakeVariant("")}, nil
+					case "Description":
+						return []any{dbus.MakeVariant("")}, nil
+					case "ChildCount":
+						return []any{dbus.MakeVariant(int32(0))}, nil
+					case "Parent":
+						return []any{dbus.MakeVariant([]any{bus, dbus.ObjectPath(ATSPIRootPath)})}, nil
+					}
 				}
 			case ATSPIAccessibleGetRole:
 				return []any{ATSPIRoleHeading}, nil
 			case ATSPIAccessibleGetRoleName:
 				return []any{"heading"}, nil
 			case ATSPIAccessibleGetState:
-				return []any{[]uint32{ATSPIStateVisible, ATSPIStateSensitive}}, nil
+				return []any{encodeTestStateWords(ATSPIStateVisible, ATSPIStateSensitive)}, nil
 			case ATSPIAccessibleGetAttributes:
 				return []any{map[string]string{"level": "2"}}, nil
 			case ATSPIAccessibleGetInterfaces:
 				return []any{[]string{ATSPIAccessibleIface, ATSPITextIface}}, nil
 			case ATSPIAccessibleGetChildren:
 				return []any{[]any{}}, nil
-			case ATSPITextGetCharacterCount:
-				return []any{int32(utf8.RuneCountInString(headingText))}, nil
+			case ATSPITextGetCharacterCount, ATSPITextGetCaretOffset:
+				t.Fatalf("legacy method %s must not be called; use Properties.Get", call.Method)
 			case ATSPITextGetText:
 				return []any{headingText}, nil
 			}
@@ -574,7 +584,7 @@ func TestGoSnapshotOptionalInterfaceAbsenceAndInvalidArgs(t *testing.T) {
 			case ATSPIAccessibleGetRoleName:
 				return []any{"table cell"}, nil
 			case ATSPIAccessibleGetState:
-				return []any{[]uint32{ATSPIStateVisible, ATSPIStateSensitive}}, nil
+				return []any{encodeTestStateWords(ATSPIStateVisible, ATSPIStateSensitive)}, nil
 			case ATSPIAccessibleGetAttributes:
 				return []any{map[string]string{}}, nil
 			case ATSPIAccessibleGetInterfaces:
@@ -631,7 +641,7 @@ func TestGoSnapshotOptionalInterfaceAbsenceAndInvalidArgs(t *testing.T) {
 			case ATSPIAccessibleGetRoleName:
 				return []any{"panel"}, nil
 			case ATSPIAccessibleGetState:
-				return []any{[]uint32{ATSPIStateVisible, ATSPIStateSensitive}}, nil
+				return []any{encodeTestStateWords(ATSPIStateVisible, ATSPIStateSensitive)}, nil
 			case ATSPIAccessibleGetAttributes:
 				return []any{map[string]string{}}, nil
 			case ATSPIAccessibleGetInterfaces:
@@ -698,7 +708,7 @@ func TestGoSnapshotDefunctAndMissingObject(t *testing.T) {
 				case ATSPIAccessibleGetRoleName:
 					return []any{"document web"}, nil
 				case ATSPIAccessibleGetState:
-					return []any{[]uint32{ATSPIStateDefunct}}, nil
+					return []any{encodeTestStateWords(ATSPIStateDefunct)}, nil
 				case ATSPIAccessibleGetAttributes:
 					return []any{map[string]string{}}, nil
 				case ATSPIAccessibleGetInterfaces:
@@ -749,7 +759,7 @@ func TestGoSnapshotGenerationMismatchDetection(t *testing.T) {
 			case ATSPIAccessibleGetRoleName:
 				return []any{"panel"}, nil
 			case ATSPIAccessibleGetState:
-				return []any{[]uint32{ATSPIStateVisible, ATSPIStateSensitive}}, nil
+				return []any{encodeTestStateWords(ATSPIStateVisible, ATSPIStateSensitive)}, nil
 			case ATSPIAccessibleGetAttributes:
 				if !bumped && reg != nil {
 					bumped = true
@@ -845,7 +855,7 @@ func TestGoSnapshotApplicationMetadataCached(t *testing.T) {
 			case ATSPIAccessibleGetRoleName:
 				return []any{"panel"}, nil
 			case ATSPIAccessibleGetState:
-				return []any{[]uint32{ATSPIStateVisible, ATSPIStateSensitive}}, nil
+				return []any{encodeTestStateWords(ATSPIStateVisible, ATSPIStateSensitive)}, nil
 			case ATSPIAccessibleGetAttributes:
 				return []any{map[string]string{}}, nil
 			case ATSPIAccessibleGetInterfaces:
@@ -945,7 +955,7 @@ func TestGoSnapshotApplicationMetadataCached(t *testing.T) {
 			case ATSPIAccessibleGetRoleName:
 				return []any{"panel"}, nil
 			case ATSPIAccessibleGetState:
-				return []any{[]uint32{ATSPIStateVisible, ATSPIStateSensitive}}, nil
+				return []any{encodeTestStateWords(ATSPIStateVisible, ATSPIStateSensitive)}, nil
 			case ATSPIAccessibleGetAttributes:
 				return []any{map[string]string{}}, nil
 			case ATSPIAccessibleGetInterfaces:

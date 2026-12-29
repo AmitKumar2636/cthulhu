@@ -443,6 +443,20 @@ func TestProviderResolveRouteFallbacksAndDiscovery(t *testing.T) {
 		}
 	})
 
+	t.Run("unknown object discovery falls back", func(t *testing.T) {
+		shared := &providerFakeCaller{
+			handle: func(ctx context.Context, call DBusCall) ([]any, error) {
+				return nil, dbus.Error{Name: "org.freedesktop.DBus.Error.UnknownObject", Body: []any{"no root"}}
+			},
+		}
+		registry := newTestProviderRegistry(shared)
+		t.Cleanup(func() { _ = registry.Close() })
+		route, err := registry.ResolveRoute(ctx, ":1.42")
+		if err != nil || route.Private || route.Caller != shared {
+			t.Fatalf("unknown object route = %#v, %v", route, err)
+		}
+	})
+
 	t.Run("private p2p route", func(t *testing.T) {
 		const address = "unix:path=/tmp/cthulhu-private-bus"
 		shared := &providerFakeCaller{
@@ -926,6 +940,57 @@ type testAccessibleProviderService struct{}
 
 func (testAccessibleProviderService) GetRole() (uint32, *dbus.Error) {
 	return ATSPIRolePushButton, nil
+}
+
+type testA11yBusService struct {
+	address string
+}
+
+func (service testA11yBusService) GetAddress() (string, *dbus.Error) {
+	return service.address, nil
+}
+
+func TestProviderDialAccessibilityBusSurvivesContextCancel(t *testing.T) {
+	sessionAddr := startTestDBusDaemon(t)
+	a11yAddr := startTestDBusDaemon(t)
+	serviceConn, err := dbus.Connect(sessionAddr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = serviceConn.Close() })
+	reply, err := serviceConn.RequestName("org.a11y.Bus", 0)
+	if err != nil || reply != dbus.RequestNameReplyPrimaryOwner {
+		t.Fatalf("RequestName(org.a11y.Bus) = %v, %v", reply, err)
+	}
+	if err := serviceConn.Export(testA11yBusService{address: a11yAddr}, dbus.ObjectPath("/org/a11y/bus"), "org.a11y.Bus"); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("DBUS_SESSION_BUS_ADDRESS", sessionAddr)
+
+	startCtx, cancelStart := context.WithTimeout(context.Background(), 5*time.Second)
+	conn, err := dialAccessibilityBus(startCtx)
+	if err != nil {
+		cancelStart()
+		t.Fatalf("dialAccessibilityBus failed: %v", err)
+	}
+	t.Cleanup(func() { _ = conn.Close() })
+
+	// Simulate Start(ctx) returning and canceling its context.
+	cancelStart()
+	time.Sleep(25 * time.Millisecond)
+
+	if !conn.Connected() {
+		t.Fatal("accessibility bus connection closed after Start context was canceled")
+	}
+	callCtx, cancelCall := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancelCall()
+	var names []string
+	if err := conn.BusObject().CallWithContext(callCtx, "org.freedesktop.DBus.ListNames", 0).Store(&names); err != nil {
+		t.Fatalf("ListNames failed after Start context cancellation: %v", err)
+	}
+	if len(names) == 0 {
+		t.Fatal("ListNames returned empty list")
+	}
 }
 
 func TestProviderPrivateBusIntegration(t *testing.T) {

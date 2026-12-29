@@ -323,7 +323,7 @@ func TestGoTransferReaderSecurityAndRedaction(t *testing.T) {
 				case ATSPIAccessibleGetRole:
 					return []any{ATSPIRoleEntry}, nil
 				case ATSPIAccessibleGetState:
-					return []any{[]uint32{ATSPIStateShowing}}, nil
+					return []any{encodeTestStateWords(ATSPIStateShowing)}, nil
 				case ATSPIAccessibleGetAttributes:
 					return []any{map[string]string{"input-type": "password"}}, nil
 				default:
@@ -345,7 +345,7 @@ func TestGoTransferReaderSecurityAndRedaction(t *testing.T) {
 				case ATSPIAccessibleGetRole:
 					return []any{ATSPIRoleText}, nil
 				case ATSPIAccessibleGetState:
-					return []any{[]uint32{ATSPIStateDefunct}}, nil
+					return []any{encodeTestStateWords(ATSPIStateDefunct)}, nil
 				}
 				return nil, dbus.Error{Name: "org.freedesktop.DBus.Error.UnknownMethod"}
 			},
@@ -369,7 +369,7 @@ func TestGoTransferReaderPathsTextSelectionAndLimits(t *testing.T) {
 				case ATSPIAccessibleGetRole:
 					return []any{ATSPIRoleIcon}, nil
 				case ATSPIAccessibleGetState:
-					return []any{[]uint32{ATSPIStateShowing}}, nil
+					return []any{encodeTestStateWords(ATSPIStateShowing)}, nil
 				case ATSPIAccessibleGetAttributes:
 					return []any{map[string]string{"file-uri": "file:///tmp/notes.txt"}}, nil
 				}
@@ -392,7 +392,7 @@ func TestGoTransferReaderPathsTextSelectionAndLimits(t *testing.T) {
 				case ATSPIAccessibleGetRole:
 					return []any{ATSPIRoleIcon}, nil
 				case ATSPIAccessibleGetState:
-					return []any{[]uint32{ATSPIStateShowing}}, nil
+					return []any{encodeTestStateWords(ATSPIStateShowing)}, nil
 				case ATSPIAccessibleGetAttributes:
 					return []any{map[string]string{}}, nil
 				}
@@ -412,7 +412,7 @@ func TestGoTransferReaderPathsTextSelectionAndLimits(t *testing.T) {
 				case ATSPIAccessibleGetRole:
 					return []any{ATSPIRoleText}, nil
 				case ATSPIAccessibleGetState:
-					return []any{[]uint32{ATSPIStateShowing}}, nil
+					return []any{encodeTestStateWords(ATSPIStateShowing)}, nil
 				case ATSPIAccessibleGetAttributes:
 					return []any{map[string]string{}}, nil
 				case ATSPITextGetNSelections:
@@ -441,13 +441,17 @@ func TestGoTransferReaderPathsTextSelectionAndLimits(t *testing.T) {
 				case ATSPIAccessibleGetRole:
 					return []any{ATSPIRoleText}, nil
 				case ATSPIAccessibleGetState:
-					return []any{[]uint32{ATSPIStateShowing}}, nil
+					return []any{encodeTestStateWords(ATSPIStateShowing)}, nil
 				case ATSPIAccessibleGetAttributes:
 					return []any{map[string]string{}}, nil
 				case ATSPITextGetNSelections:
 					return []any{int32(0)}, nil
-				case ATSPITextGetCaretOffset:
-					return []any{int32(4)}, nil
+				case ATSPITextGetCaretOffset, ATSPITextGetCharacterCount:
+					t.Fatalf("legacy method %s must not be called; use Properties.Get", call.Method)
+				case dbusPropertiesGetMethod:
+					if len(call.Args) == 2 && call.Args[0] == ATSPITextIface && call.Args[1] == atspiTextCaretOffset {
+						return []any{dbus.MakeVariant(int32(4))}, nil
+					}
 				case ATSPITextGetStringAtOffset:
 					if call.Args[1].(uint32) != ATSPITextGranularityLine {
 						t.Errorf("granularity = %v, want line", call.Args[1])
@@ -475,7 +479,7 @@ func TestGoTransferReaderPathsTextSelectionAndLimits(t *testing.T) {
 				case ATSPIAccessibleGetRole:
 					return []any{ATSPIRoleSlider}, nil
 				case ATSPIAccessibleGetState:
-					return []any{[]uint32{ATSPIStateShowing}}, nil
+					return []any{encodeTestStateWords(ATSPIStateShowing)}, nil
 				case ATSPIAccessibleGetAttributes:
 					return []any{map[string]string{}}, nil
 				case dbusPropertiesGetMethod:
@@ -507,7 +511,7 @@ func TestGoTransferReaderPathsTextSelectionAndLimits(t *testing.T) {
 				case ATSPIAccessibleGetRole:
 					return []any{ATSPIRoleLabel}, nil
 				case ATSPIAccessibleGetState:
-					return []any{[]uint32{ATSPIStateShowing}}, nil
+					return []any{encodeTestStateWords(ATSPIStateShowing)}, nil
 				case ATSPIAccessibleGetAttributes:
 					return []any{map[string]string{}}, nil
 				case dbusPropertiesGetMethod:
@@ -584,9 +588,9 @@ func makeSnapshotFakeCaller(bus string, nodes map[string]fakeSnapshotNode) *fake
 				return []any{ATSPIRoleName(node.role)}, nil
 			case ATSPIAccessibleGetState:
 				if node.states == nil {
-					return []any{[]uint32{ATSPIStateShowing}}, nil
+					return encodeTestStateSet(ATSPIStateShowing), nil
 				}
-				return []any{node.states}, nil
+				return encodeTestStateSet(node.states...), nil
 			case ATSPIAccessibleGetAttributes:
 				return []any{map[string]string{}}, nil
 			case ATSPIAccessibleGetInterfaces:

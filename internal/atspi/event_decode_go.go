@@ -61,9 +61,17 @@ func DecodeGoEvent(raw ATSPIEvent, captured time.Time) (Event, error) {
 		payload = text
 	}
 
+	originPath := source.Path
 	event := NewEventWithPayload(rawType, source, payload)
+	event.OriginPath = originPath
 	event.Detail1 = int(raw.Detail1)
 	event.Captured = captured
+	if event.Type == ActiveDescendantEvent {
+		if childID, ok := extractEventObjectRef(raw.AnyData, source.BusName); ok {
+			event.Source.BusName = sanitizeSnapshotField(childID.BusName)
+			event.Source.Path = sanitizeSnapshotField(childID.Path)
+		}
+	}
 
 	topLevelPath := string(raw.TopLevelObjectPath)
 	if topLevelPath == "" {
@@ -119,8 +127,9 @@ func MirrorEventFromATSPI(raw ATSPIEvent) (MirrorEvent, bool) {
 		matchesEventKind(rawType, TextDeletedEvent),
 		rawType == TextAttributesChangedEvent:
 		return MirrorEvent{Kind: EventTextChanged, Path: sourcePath}, true
-	case rawType == ValueChangedEvent,
-		strings.HasPrefix(rawType, "object:property-change:"):
+	case rawType == AccessibleNameEvent,
+		rawType == ValueChangedEvent,
+		rawType == AccessibleValueEvent:
 		return MirrorEvent{Kind: EventPropertyChanged, Path: sourcePath}, true
 	case isGoSemanticStateEvent(rawType):
 		return MirrorEvent{Kind: EventStateChanged, Path: sourcePath}, true
@@ -170,6 +179,32 @@ func stringProperty(properties map[string]any, key string) (string, bool) {
 		return "", false
 	}
 	return text, true
+}
+
+func extractEventObjectRef(anyData any, fallbackBus string) (ObjectID, bool) {
+	var ref ATSPIObjectReference
+	switch value := unwrapVariant(anyData).(type) {
+	case ATSPIObjectReference:
+		ref = value
+	case []any:
+		decoded, err := DecodeObjectReference(value)
+		if err != nil {
+			return ObjectID{}, false
+		}
+		ref = decoded
+	default:
+		return ObjectID{}, false
+	}
+	path := string(ref.Path)
+	if path == "" || path == atspiNullObjectPath {
+		return ObjectID{}, false
+	}
+	bus := ref.BusName
+	if bus == "" {
+		bus = fallbackBus
+	}
+	id := NewObjectID(bus, path)
+	return id, id.Valid()
 }
 
 func extractEventChildPath(anyData any) string {

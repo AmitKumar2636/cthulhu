@@ -227,6 +227,33 @@ func TestGoEventMirrorEventFromATSPI(t *testing.T) {
 			want:   MirrorEvent{Kind: EventPropertyChanged, Path: "/doc/btn"},
 		},
 		{
+			name:   "accessible value property change",
+			raw:    ATSPIEvent{Type: AccessibleValueEvent, Source: ATSPIObjectReference{Path: "/doc/slider"}},
+			wantOK: true,
+			want:   MirrorEvent{Kind: EventPropertyChanged, Path: "/doc/slider"},
+		},
+		{
+			name:   "value changed",
+			raw:    ATSPIEvent{Type: ValueChangedEvent, Source: ATSPIObjectReference{Path: "/doc/slider"}},
+			wantOK: true,
+			want:   MirrorEvent{Kind: EventPropertyChanged, Path: "/doc/slider"},
+		},
+		{
+			name:   "non-semantic widget property change ignored",
+			raw:    ATSPIEvent{Type: "object:property-change:widget", Source: ATSPIObjectReference{Path: "/doc/btn"}},
+			wantOK: false,
+		},
+		{
+			name:   "non-semantic renderer property change ignored",
+			raw:    ATSPIEvent{Type: "object:property-change:renderer", Source: ATSPIObjectReference{Path: "/doc/cell"}},
+			wantOK: false,
+		},
+		{
+			name:   "non-semantic accessible-parent property change ignored",
+			raw:    ATSPIEvent{Type: "object:property-change:accessible-parent", Source: ATSPIObjectReference{Path: "/doc/btn"}},
+			wantOK: false,
+		},
+		{
 			name:   "semantic state change",
 			raw:    ATSPIEvent{Type: "object:state-changed:checked", Detail1: 1, Source: ATSPIObjectReference{Path: "/doc/cb"}},
 			wantOK: true,
@@ -452,6 +479,85 @@ func TestGoEventDispatcherInvalidationBeforeQueue(t *testing.T) {
 	}
 	if ev := <-d.Events(); ev.Type != TextInsertedEvent {
 		t.Fatalf("queued event type = %q, want %q", ev.Type, TextInsertedEvent)
+	}
+}
+
+func TestGoEventDispatcherEnrichOrderAndPreservesFields(t *testing.T) {
+	captured := time.Date(2026, 12, 28, 10, 30, 0, 0, time.UTC)
+	var order []string
+	var filterSawRole, filterSawName string
+	var filterSawFocused bool
+
+	var d *GoEventDispatcher
+	d = NewGoEventDispatcher(GoEventDispatcherConfig{
+		Now: func() time.Time { return captured },
+		Invalidate: func(raw ATSPIEvent) []Repair {
+			_ = d.SecureEpoch()
+			order = append(order, "invalidate")
+			return nil
+		},
+		Enrich: func(raw ATSPIEvent, ev *Event) {
+			// Verify no lock is held while invoking Enrich.
+			_ = d.SecureEpoch()
+			_ = d.HasPendingSelection()
+			order = append(order, "enrich")
+			ev.Source.Role = "push button"
+			ev.Source.Name = "Save"
+			ev.Source.Focused = true
+			ev.Source.Text = "existing text"
+		},
+		Filter: func(ev Event) bool {
+			_ = d.SecureEpoch()
+			order = append(order, "filter")
+			filterSawRole = ev.Source.Role
+			filterSawName = ev.Source.Name
+			filterSawFocused = ev.Source.Focused
+			return ev.Source.Role == "push button"
+		},
+	})
+
+	raw := ATSPIEvent{
+		Type:    TextInsertedEvent + ":system",
+		Detail1: 2,
+		AnyData: dbus.MakeVariant("hi\r\n"),
+		Source:  ATSPIObjectReference{BusName: ":1.88", Path: "/org/a11y/atspi/accessible/btn"},
+	}
+	enq, _, err := d.Dispatch(raw, d.SecureEpoch())
+	if err != nil || !enq {
+		t.Fatalf("Dispatch: enq=%v err=%v", enq, err)
+	}
+	if len(order) != 3 || order[0] != "invalidate" || order[1] != "enrich" || order[2] != "filter" {
+		t.Fatalf("callback order = %v, want [invalidate enrich filter]", order)
+	}
+	if filterSawRole != "push button" || filterSawName != "Save" || !filterSawFocused {
+		t.Fatalf("Filter saw role=%q name=%q focused=%v", filterSawRole, filterSawName, filterSawFocused)
+	}
+	ev := <-d.Events()
+	if !ev.Captured.Equal(captured) {
+		t.Fatalf("Captured = %v, want %v", ev.Captured, captured)
+	}
+	if ev.Payload != "hi" || ev.TextChangeLength != 4 || !ev.TextChangeEndsLine {
+		t.Fatalf("decoded text metadata lost: payload=%q len=%d endsLine=%v", ev.Payload, ev.TextChangeLength, ev.TextChangeEndsLine)
+	}
+	if ev.Source.Text != "existing text" || ev.Source.Role != "push button" || ev.Source.Name != "Save" {
+		t.Fatalf("unexpected enriched source: %#v", ev.Source)
+	}
+
+	// SetEnrich replacing hook and secure epoch bump during Enrich drops stale event.
+	filterCalled := false
+	d.SetFilter(func(ev Event) bool {
+		filterCalled = true
+		return true
+	})
+	d.SetEnrich(func(raw ATSPIEvent, ev *Event) {
+		d.AdvanceSecureEpoch()
+	})
+	enq, _, err = d.Dispatch(raw, d.SecureEpoch())
+	if err != nil || enq {
+		t.Fatalf("stale-after-enrich Dispatch: enq=%v err=%v, want false, nil", enq, err)
+	}
+	if filterCalled {
+		t.Fatal("Filter should not run when secure epoch advanced during Enrich")
 	}
 }
 

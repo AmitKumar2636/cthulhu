@@ -21,9 +21,15 @@ type GoEventDispatcherConfig struct {
 	// queueing. Returning false drops the event. Always called with no lock held.
 	Filter func(Event) bool
 
-	// Invalidate optionally runs before filtering and queueing (for example to
-	// wire AccessibleTree.ApplyMirrorEvent). Always called with no lock held.
+	// Invalidate optionally runs before enriching, filtering, and queueing
+	// (for example to wire AccessibleTree.ApplyMirrorEvent). Always called with
+	// no lock held.
 	Invalidate func(raw ATSPIEvent) []Repair
+
+	// Enrich optionally populates event metadata (such as Event.Source Role,
+	// Name, and states) after DecodeGoEvent and Invalidate and before Filter,
+	// pending-selection handling, and queueing. Always called with no lock held.
+	Enrich func(raw ATSPIEvent, ev *Event)
 
 	// OnSecureReset is optionally called after AdvanceSecureEpoch increments the
 	// epoch and clears pending state. Always called with no lock held.
@@ -47,6 +53,7 @@ type GoEventDispatcher struct {
 	now           func() time.Time
 	filter        func(Event) bool
 	invalidate    func(raw ATSPIEvent) []Repair
+	enrich        func(raw ATSPIEvent, ev *Event)
 	onSecureReset func(newEpoch uint64)
 	pending       *pendingSelectionEvent
 }
@@ -63,6 +70,7 @@ func NewGoEventDispatcher(cfg GoEventDispatcherConfig) *GoEventDispatcher {
 		now:           now,
 		filter:        cfg.Filter,
 		invalidate:    cfg.Invalidate,
+		enrich:        cfg.Enrich,
 		onSecureReset: cfg.OnSecureReset,
 	}
 }
@@ -113,6 +121,13 @@ func (d *GoEventDispatcher) SetInvalidate(invalidate func(raw ATSPIEvent) []Repa
 	d.mu.Unlock()
 }
 
+// SetEnrich replaces the optional event enrichment callback.
+func (d *GoEventDispatcher) SetEnrich(enrich func(raw ATSPIEvent, ev *Event)) {
+	d.mu.Lock()
+	d.enrich = enrich
+	d.mu.Unlock()
+}
+
 // SetOnSecureReset replaces the optional secure-reset callback.
 func (d *GoEventDispatcher) SetOnSecureReset(fn func(newEpoch uint64)) {
 	d.mu.Lock()
@@ -153,10 +168,10 @@ func (d *GoEventDispatcher) FlushPendingSelection() bool {
 	return d.enqueueLocked(pending.event)
 }
 
-// Dispatch decodes raw, applies Invalidate before filtering or queueing, drops
-// stale epochs and filtered events, enforces single-slot deferred selection
-// ordering, and performs non-blocking delivery to Events(). No locks are held
-// while invoking Now, Invalidate, or Filter.
+// Dispatch decodes raw, applies Invalidate and Enrich before filtering or
+// queueing, drops stale epochs and filtered events, enforces single-slot
+// deferred selection ordering, and performs non-blocking delivery to Events().
+// No locks are held while invoking Now, Invalidate, Enrich, or Filter.
 func (d *GoEventDispatcher) Dispatch(raw ATSPIEvent, epoch uint64) (enqueued bool, repairs []Repair, err error) {
 	if epoch != d.secureEpoch.Load() {
 		return false, nil, nil
@@ -166,6 +181,7 @@ func (d *GoEventDispatcher) Dispatch(raw ATSPIEvent, epoch uint64) (enqueued boo
 	now := d.now
 	filter := d.filter
 	invalidate := d.invalidate
+	enrich := d.enrich
 	d.mu.Unlock()
 
 	captured := now()
@@ -176,6 +192,12 @@ func (d *GoEventDispatcher) Dispatch(raw ATSPIEvent, epoch uint64) (enqueued boo
 
 	if invalidate != nil {
 		repairs = invalidate(raw)
+	}
+	if epoch != d.secureEpoch.Load() {
+		return false, repairs, nil
+	}
+	if enrich != nil {
+		enrich(raw, &event)
 	}
 	if epoch != d.secureEpoch.Load() {
 		return false, repairs, nil

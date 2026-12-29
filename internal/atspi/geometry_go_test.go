@@ -344,11 +344,11 @@ func TestGoWindowSwitcherSkipsBrokenApps(t *testing.T) {
 				case ATSPIAccessibleGetState:
 					switch string(call.Path) {
 					case frame.Path:
-						return []any{[]uint32{ATSPIStateActive, ATSPIStateShowing, ATSPIStateVisible}}, nil
+						return []any{encodeTestStateWords(ATSPIStateActive, ATSPIStateShowing, ATSPIStateVisible)}, nil
 					case dialog.Path:
-						return []any{[]uint32{ATSPIStateShowing, ATSPIStateIconified}}, nil
+						return []any{encodeTestStateWords(ATSPIStateShowing, ATSPIStateIconified)}, nil
 					case defunctWin.Path:
-						return []any{[]uint32{ATSPIStateDefunct}}, nil
+						return []any{encodeTestStateWords(ATSPIStateDefunct)}, nil
 					}
 				case dbusPropertiesGetMethod:
 					switch string(call.Path) {
@@ -606,7 +606,7 @@ func TestGoWindowSwitcherRegistryP2PRoutingAndHungSkip(t *testing.T) {
 			case ATSPIAccessibleGetRole:
 				return []any{ATSPIRoleFrame}, nil
 			case ATSPIAccessibleGetState:
-				return []any{[]uint32{ATSPIStateActive, ATSPIStateShowing, ATSPIStateVisible}}, nil
+				return []any{encodeTestStateWords(ATSPIStateActive, ATSPIStateShowing, ATSPIStateVisible)}, nil
 			case dbusPropertiesGetMethod:
 				return []any{dbus.MakeVariant("P2P Window")}, nil
 			case ATSPIComponentGetExtents:

@@ -26,6 +26,7 @@ const (
 	DefaultGoSignalBuffer = 256
 
 	defaultGoCaptureTimeout    = 800 * time.Millisecond
+	defaultGoEnrichTimeout     = 250 * time.Millisecond
 	defaultGoIdleFlushInterval = 50 * time.Millisecond
 )
 
@@ -136,6 +137,7 @@ type GoAdapter struct {
 
 	activeRun        *goAdapterRun
 	tree             *AccessibleTree
+	reviewBus        string
 	documentTree     *AccessibleTree
 	documentTextTree *AccessibleTree
 
@@ -209,6 +211,7 @@ func NewGoAdapter(cfg GoAdapterConfig) *GoAdapter {
 	adapter.dispatcher = NewGoEventDispatcher(GoEventDispatcherConfig{
 		Filter:     adapter.filter.AllowEvent,
 		Invalidate: adapter.invalidateFromEvent,
+		Enrich:     adapter.enrichEvent,
 	})
 	return adapter
 }
@@ -324,27 +327,575 @@ func (a *GoAdapter) activeTrees() []*AccessibleTree {
 	return trees
 }
 
-func (a *GoAdapter) lookupCachedSnapshot(id ObjectID) (Snapshot, bool) {
+func (a *GoAdapter) lookupCachedEntry(id ObjectID) (cachedTreeEntry, bool) {
 	if a == nil || !id.Valid() {
-		return Snapshot{}, false
+		return cachedTreeEntry{}, false
 	}
 	for _, tree := range a.activeTrees() {
-		if snap, ok := lookupTreeSnapshot(tree, id); ok {
-			return snap, true
+		if entry, ok := lookupTreeSnapshotEntry(tree, id); ok {
+			return entry, true
 		}
 	}
-	return Snapshot{}, false
+	return cachedTreeEntry{}, false
 }
 
-func lookupTreeSnapshot(tree *AccessibleTree, id ObjectID) (Snapshot, bool) {
+func (a *GoAdapter) lookupCachedSnapshot(id ObjectID) (Snapshot, bool) {
+	entry, ok := a.lookupCachedEntry(id)
+	return entry.snapshot, ok
+}
+
+func isEnrichableEventType(eventType string) bool {
+	if strings.HasPrefix(eventType, "object:property-change:") {
+		return eventType == AccessibleNameEvent || eventType == AccessibleValueEvent
+	}
+	switch eventType {
+	case FocusEvent,
+		FocusedStateEvent,
+		SelectionChangedEvent,
+		SelectedStateEvent,
+		ActiveDescendantEvent,
+		WindowActivatedEvent,
+		WindowCreateEvent,
+		AccessibleNameEvent,
+		AccessibleValueEvent,
+		ValueChangedEvent,
+		AnnouncementEvent:
+		return true
+	}
+	if strings.HasPrefix(eventType, "object:state-changed:") {
+		return eventType != DefunctStateEvent
+	}
+	return false
+}
+
+func mergeEnrichedSnapshot(dst *Snapshot, src Snapshot, eventType string, detail1 int) {
+	if dst.BusName == "" {
+		dst.BusName = src.BusName
+	}
+	if dst.Path == "" {
+		dst.Path = src.Path
+	}
+	if dst.Role == "" {
+		dst.Role = src.Role
+	}
+	if dst.Name == "" {
+		dst.Name = src.Name
+	}
+	if dst.Description == "" {
+		dst.Description = src.Description
+	}
+	if dst.ApplicationName == "" {
+		dst.ApplicationName = src.ApplicationName
+	}
+	if dst.ApplicationProcess == "" {
+		dst.ApplicationProcess = src.ApplicationProcess
+	}
+	if dst.ApplicationPID == 0 {
+		dst.ApplicationPID = src.ApplicationPID
+	}
+	if dst.ToolkitName == "" {
+		dst.ToolkitName = src.ToolkitName
+	}
+	if !dst.StatesKnown && src.StatesKnown {
+		dst.StatesKnown = true
+		dst.Active = src.Active
+		dst.Showing = src.Showing
+		dst.Visible = src.Visible
+		dst.Defunct = src.Defunct
+		dst.Focusable = src.Focusable
+		dst.Focused = src.Focused
+		dst.Selected = src.Selected
+		dst.Editable = src.Editable
+		dst.Autocomplete = src.Autocomplete
+		dst.AutocompletePopup = src.AutocompletePopup
+		dst.HasPopup = src.HasPopup
+		dst.Checkable = src.Checkable
+		dst.Checked = src.Checked
+		dst.Expandable = src.Expandable
+		dst.Expanded = src.Expanded
+		dst.Indeterminate = src.Indeterminate
+		dst.Invalid = src.Invalid
+		dst.Multiselectable = src.Multiselectable
+		dst.ReadOnly = src.ReadOnly
+		dst.Required = src.Required
+		dst.Visited = src.Visited
+	}
+	if !dst.SensitiveKnown && src.SensitiveKnown {
+		dst.Sensitive = src.Sensitive
+		dst.SensitiveKnown = true
+	}
+	if !dst.BrowserTab && src.BrowserTab {
+		dst.BrowserTab = true
+	}
+	if !dst.Autocomplete && src.Autocomplete {
+		dst.Autocomplete = true
+	}
+	if !dst.AutocompletePopup && src.AutocompletePopup {
+		dst.AutocompletePopup = true
+	}
+	if !dst.HasPopup && src.HasPopup {
+		dst.HasPopup = true
+	}
+	if !dst.Editable && src.Editable {
+		dst.Editable = true
+	}
+	if !dst.SoundGeometry.ObjectKnown && src.SoundGeometry.ObjectKnown {
+		dst.SoundGeometry = src.SoundGeometry
+	}
+	if len(dst.BrailleContext) == 0 && len(src.BrailleContext) > 0 {
+		dst.BrailleContext = src.BrailleContext
+	}
+	if len(dst.SpeechContext) == 0 && len(src.SpeechContext) > 0 {
+		dst.SpeechContext = src.SpeechContext
+	}
+	if !dst.ChildCountKnown && src.ChildCountKnown {
+		dst.ChildCount = src.ChildCount
+		dst.ChildCountKnown = true
+	}
+	if dst.HeadingLevel == 0 && src.HeadingLevel > 0 {
+		dst.HeadingLevel = src.HeadingLevel
+	}
+	if !dst.TablePositionKnown && src.TablePositionKnown {
+		dst.TableRowIndex = src.TableRowIndex
+		dst.TableColumnIndex = src.TableColumnIndex
+		dst.TableRowSpan = src.TableRowSpan
+		dst.TableColumnSpan = src.TableColumnSpan
+		dst.TablePositionKnown = true
+	}
+	if dst.TableRowCount == 0 && src.TableRowCount > 0 {
+		dst.TableRowCount = src.TableRowCount
+	}
+	if dst.TableColumnCount == 0 && src.TableColumnCount > 0 {
+		dst.TableColumnCount = src.TableColumnCount
+	}
+	if dst.TableName == "" && src.TableName != "" {
+		dst.TableName = src.TableName
+	}
+	if dst.TablePath == "" && src.TablePath != "" {
+		dst.TablePath = src.TablePath
+	}
+	if dst.TableRowText == "" && src.TableRowText != "" {
+		dst.TableRowText = src.TableRowText
+	}
+	if !dst.GUITable && src.GUITable {
+		dst.GUITable = true
+	}
+	if !dst.Defunct {
+		switch eventType {
+		case FocusEvent:
+			dst.Focused = true
+		case FocusedStateEvent:
+			dst.Focused = detail1 != 0
+		case SelectedStateEvent:
+			dst.Selected = detail1 != 0
+		}
+	}
+	if dst.Role == "password text" {
+		dst.Text = ""
+		dst.ValueText = ""
+		dst.SelectionText = ""
+		dst.CaretCharacter = ""
+		dst.TextBeforeCaret = ""
+		dst.BrailleLine = ""
+		dst.TextCaretKnown = false
+		dst.DocumentTextDigest = [32]byte{}
+	} else {
+		if dst.Text == "" && src.Text != "" {
+			dst.Text = src.Text
+		}
+		if !dst.ValueKnown && src.ValueKnown {
+			dst.ValueKnown = true
+			dst.CurrentValue = src.CurrentValue
+			dst.MinimumValue = src.MinimumValue
+			dst.MaximumValue = src.MaximumValue
+			dst.MinimumIncrement = src.MinimumIncrement
+		}
+		if dst.ValueText == "" && src.ValueText != "" {
+			dst.ValueText = src.ValueText
+		}
+	}
+}
+
+func (a *GoAdapter) enrichEvent(raw ATSPIEvent, ev *Event) {
+	if a == nil || ev == nil || a.isSecureInputActive() {
+		return
+	}
+	id := ev.Source.ID()
+	if !id.Valid() {
+		return
+	}
+	rawType := sanitizeSnapshotField(raw.Type)
+	if rawType == "" && raw.Interface != "" && raw.Member != "" {
+		rawType = sanitizeSnapshotField(ATSPIEventType(raw.Interface, raw.Member, ""))
+	}
+	eventType := ev.Type
+	if eventType == "" {
+		eventType = canonicalObjectChangeEventType(rawType)
+	}
+	if !isEnrichableEventType(eventType) {
+		return
+	}
+
+	// Fast path: reuse cached tree snapshot without any D-Bus I/O, except when
+	// selection/table focus on a container that may have children must resolve
+	// its live selected child from the provider.
+	if cachedEntry, ok := a.lookupCachedEntry(id); ok {
+		cached := cachedEntry.snapshot
+		mayRedirect := cachedEntry.canHaveChildren &&
+			(eventType == SelectionChangedEvent ||
+				((eventType == FocusEvent || eventType == FocusedStateEvent) && isTableRedirectCandidateRole(cached.Role)))
+		if !mayRedirect {
+			mergeEnrichedSnapshot(&ev.Source, cached, eventType, ev.Detail1)
+			if !ev.Window.Valid() {
+				if winID, _, found := resolveGoEventWindow(*ev, ev.Source); found {
+					ev.Window = winID
+				}
+			}
+			if cached.Role != "" {
+				return
+			}
+		}
+	}
+
+	run := a.currentRun()
+	if run == nil || run.snapshotFetcher == nil || run.registry == nil || run.ctx.Err() != nil {
+		return
+	}
+	if run.registry.IsProviderHung(id.BusName, time.Now()) {
+		return
+	}
+
+	enrichCtx, cancel := context.WithTimeout(run.ctx, defaultGoEnrichTimeout)
+	defer cancel()
+	if a.isSecureInputActive() {
+		return
+	}
+	res, err := run.snapshotFetcher.FetchNode(enrichCtx, id, GoSnapshotOptions{
+		SkipChildren:            true,
+		IncludeBounds:           false,
+		IncludeText:             false,
+		IncludeActions:          false,
+		IncludeDocumentMetadata: true,
+	})
+	if err != nil || a.isSecureInputActive() {
+		return
+	}
+	if childID, ok := a.resolveGoEventTarget(enrichCtx, run, eventType, id, res); ok {
+		if ev.OriginPath == "" {
+			ev.OriginPath = id.Path
+		}
+		childRes, childErr := run.snapshotFetcher.FetchNode(enrichCtx, childID, GoSnapshotOptions{
+			SkipChildren:            true,
+			IncludeBounds:           false,
+			IncludeText:             false,
+			IncludeActions:          false,
+			IncludeDocumentMetadata: true,
+		})
+		if childErr == nil && !a.isSecureInputActive() {
+			ev.Source = Snapshot{BusName: childID.BusName, Path: childID.Path}
+			if ev.Source.ApplicationPID == 0 && res.Snapshot.ApplicationPID > 0 {
+				ev.Source.ApplicationPID = res.Snapshot.ApplicationPID
+			}
+			if ev.Source.ApplicationProcess == "" && res.Snapshot.ApplicationProcess != "" {
+				ev.Source.ApplicationProcess = res.Snapshot.ApplicationProcess
+			}
+			mergeEnrichedSnapshot(&ev.Source, childRes.Snapshot, eventType, ev.Detail1)
+			if !ev.Source.Defunct && ev.Source.Role == "table cell" && ev.Source.Name == "" {
+				remaining := 20
+				if label := a.goTableCellLabel(enrichCtx, run, childID, 0, &remaining); label != "" {
+					ev.Source.Name = sanitizeSnapshotField(label)
+				}
+			}
+			a.enrichGoTableContext(enrichCtx, run, eventType, childID, ev)
+			if !ev.Window.Valid() {
+				if winID, _, found := resolveGoEventWindow(*ev, ev.Source); found {
+					ev.Window = winID
+				}
+			}
+			return
+		}
+	}
+	mergeEnrichedSnapshot(&ev.Source, res.Snapshot, eventType, ev.Detail1)
+	if !ev.Source.Defunct && ev.Source.Role == "table cell" && ev.Source.Name == "" {
+		remaining := 20
+		if label := a.goTableCellLabel(enrichCtx, run, id, 0, &remaining); label != "" {
+			ev.Source.Name = sanitizeSnapshotField(label)
+		}
+	}
+	a.enrichGoTableContext(enrichCtx, run, eventType, id, ev)
+	if !ev.Window.Valid() {
+		if winID, _, found := resolveGoEventWindow(*ev, ev.Source); found {
+			ev.Window = winID
+		}
+	}
+}
+
+func isTableContextEventType(eventType string) bool {
+	switch eventType {
+	case WindowActivatedEvent, FocusEvent, FocusedStateEvent, SelectionChangedEvent, ActiveDescendantEvent:
+		return true
+	default:
+		return false
+	}
+}
+
+func (a *GoAdapter) enrichGoTableContext(ctx context.Context, run *goAdapterRun, eventType string, id ObjectID, ev *Event) {
+	if ev == nil || ev.Source.Defunct || ev.Source.Role != "table cell" || !isTableContextEventType(eventType) || ctx.Err() != nil {
+		return
+	}
+	var tableID ObjectID
+	if values, _, err := run.registry.CallProvider(ctx, id.BusName, DBusCall{
+		BusName: id.BusName,
+		Path:    dbus.ObjectPath(id.Path),
+		Method:  dbusPropertiesGetMethod,
+		Args:    []any{ATSPITableCellIface, "Table"},
+	}, a.captureTimeout()); err == nil && len(values) == 1 {
+		if ref, ok := extractEventObjectRef(values[0], id.BusName); ok {
+			tableID = ref
+		}
+	}
+	if !tableID.Valid() && ev.OriginPath != "" && ev.OriginPath != id.Path {
+		if originID := NewObjectID(id.BusName, ev.OriginPath); originID.Valid() {
+			tableID = originID
+		}
+	}
+	if !tableID.Valid() {
+		return
+	}
+
+	guiTable := true
+	tableName := ev.Source.TableName
+	if cachedTable, ok := a.lookupCachedSnapshot(tableID); ok {
+		if tableName == "" {
+			tableName = cachedTable.Name
+		}
+		for _, anc := range cachedTable.BrailleContext {
+			switch anc.Role {
+			case "document web", "document frame", "document text", "document spreadsheet":
+				guiTable = false
+			}
+		}
+	}
+	if tableName == "" {
+		if values, _, err := run.registry.CallProvider(ctx, tableID.BusName, DBusCall{
+			BusName: tableID.BusName,
+			Path:    dbus.ObjectPath(tableID.Path),
+			Method:  dbusPropertiesGetMethod,
+			Args:    []any{ATSPIAccessibleIface, "Name"},
+		}, a.captureTimeout()); err == nil {
+			if name, ok := decodeStringProperty(values); ok {
+				tableName = sanitizeSnapshotField(name)
+			}
+		}
+	}
+
+	rows, cols := ev.Source.TableRowCount, ev.Source.TableColumnCount
+	if rows == 0 {
+		if values, _, err := run.registry.CallProvider(ctx, tableID.BusName, DBusCall{
+			BusName: tableID.BusName,
+			Path:    dbus.ObjectPath(tableID.Path),
+			Method:  dbusPropertiesGetMethod,
+			Args:    []any{ATSPITableIface, "NRows"},
+		}, a.captureTimeout()); err == nil {
+			if v, ok := decodeInt32Property(values); ok && v >= 0 {
+				rows = int(v)
+			}
+		}
+	}
+	if cols == 0 {
+		if values, _, err := run.registry.CallProvider(ctx, tableID.BusName, DBusCall{
+			BusName: tableID.BusName,
+			Path:    dbus.ObjectPath(tableID.Path),
+			Method:  dbusPropertiesGetMethod,
+			Args:    []any{ATSPITableIface, "NColumns"},
+		}, a.captureTimeout()); err == nil {
+			if v, ok := decodeInt32Property(values); ok && v >= 0 {
+				cols = int(v)
+			}
+		}
+	}
+
+	ev.Source.TableRowCount = rows
+	ev.Source.TableColumnCount = cols
+	ev.Source.TableName = tableName
+	ev.Source.TablePath = tableID.Path
+	ev.Source.GUITable = guiTable
+
+	if ev.Source.TablePositionKnown && ev.Source.TableRowIndex >= 0 && ev.Source.TableRowIndex < rows && cols > 0 && cols <= 32 {
+		var b strings.Builder
+		remaining := 32
+		for col := 0; col < cols && ctx.Err() == nil; col++ {
+			values, _, err := run.registry.CallProvider(ctx, tableID.BusName, DBusCall{
+				BusName: tableID.BusName,
+				Path:    dbus.ObjectPath(tableID.Path),
+				Method:  ATSPITableGetAccessibleAt,
+				Args:    []any{int32(ev.Source.TableRowIndex), int32(col)},
+			}, a.captureTimeout())
+			if err != nil || len(values) != 1 {
+				continue
+			}
+			itemID, ok := extractEventObjectRef(values[0], tableID.BusName)
+			if !ok {
+				continue
+			}
+			if guiTable {
+				stateVals, _, stateErr := run.registry.CallProvider(ctx, itemID.BusName, DBusCall{
+					BusName: itemID.BusName,
+					Path:    dbus.ObjectPath(itemID.Path),
+					Method:  ATSPIAccessibleGetState,
+				}, a.captureTimeout())
+				if stateErr != nil {
+					continue
+				}
+				states, decErr := DecodeStateSetValues(stateVals)
+				if decErr != nil || !states.Has(ATSPIStateShowing) {
+					continue
+				}
+			}
+			var label string
+			if nameVals, _, nameErr := run.registry.CallProvider(ctx, itemID.BusName, DBusCall{
+				BusName: itemID.BusName,
+				Path:    dbus.ObjectPath(itemID.Path),
+				Method:  dbusPropertiesGetMethod,
+				Args:    []any{ATSPIAccessibleIface, "Name"},
+			}, a.captureTimeout()); nameErr == nil {
+				if name, ok := decodeStringProperty(nameVals); ok {
+					label = strings.TrimSpace(name)
+				}
+			}
+			if label == "" && remaining > 0 {
+				label = a.goTableCellLabel(ctx, run, itemID, 0, &remaining)
+			}
+			if label != "" && b.Len()+len(label) < 4096 {
+				if b.Len() > 0 {
+					b.WriteString(", ")
+				}
+				b.WriteString(label)
+			}
+		}
+		if b.Len() > 0 {
+			ev.Source.TableRowText = sanitizeSnapshotField(b.String())
+		}
+	}
+	ev.Source.TableRowText = mumbleTableRowText(ev.Source)
+}
+
+// goTableCellLabel mirrors legacy cthulhu_table_cell_label: GTK tree rows can
+// be unnamed while their renderer children hold the visible label.
+func (a *GoAdapter) goTableCellLabel(ctx context.Context, run *goAdapterRun, id ObjectID, depth int, remaining *int) string {
+	if remaining == nil || *remaining <= 0 || depth > 2 || !id.Valid() || ctx.Err() != nil {
+		return ""
+	}
+	*remaining--
+	if depth > 0 {
+		values, _, err := run.registry.CallProvider(ctx, id.BusName, DBusCall{
+			BusName: id.BusName,
+			Path:    dbus.ObjectPath(id.Path),
+			Method:  dbusPropertiesGetMethod,
+			Args:    []any{ATSPIAccessibleIface, "Name"},
+		}, a.captureTimeout())
+		if err == nil {
+			if name, ok := decodeStringProperty(values); ok {
+				if trimmed := strings.TrimSpace(name); trimmed != "" {
+					return trimmed
+				}
+			}
+		}
+	}
+	if depth >= 2 || *remaining <= 0 {
+		return ""
+	}
+	childrenVals, _, err := run.registry.CallProvider(ctx, id.BusName, DBusCall{
+		BusName: id.BusName,
+		Path:    dbus.ObjectPath(id.Path),
+		Method:  ATSPIAccessibleGetChildren,
+	}, a.captureTimeout())
+	if err != nil || len(childrenVals) != 1 {
+		return ""
+	}
+	refs, err := DecodeObjectReferences(childrenVals[0])
+	if err != nil {
+		return ""
+	}
+	for i := 0; i < len(refs) && i < 12 && *remaining > 0; i++ {
+		childID := refs[i].ObjectID()
+		if !childID.Valid() || childID.Path == atspiNullObjectPath {
+			continue
+		}
+		if label := a.goTableCellLabel(ctx, run, childID, depth+1, remaining); label != "" {
+			return label
+		}
+	}
+	return ""
+}
+
+func isTableRedirectCandidateRole(role string) bool {
+	switch role {
+	case "table", "tree table", "list", "tree":
+		return true
+	default:
+		return false
+	}
+}
+
+func (a *GoAdapter) resolveGoEventTarget(ctx context.Context, run *goAdapterRun, eventType string, id ObjectID, res GoNodeCaptureResult) (ObjectID, bool) {
+	if eventType != SelectionChangedEvent && eventType != FocusEvent && eventType != FocusedStateEvent {
+		return ObjectID{}, false
+	}
+	if res.Snapshot.Defunct || !containsInterface(res.Interfaces, ATSPISelectionIface) {
+		return ObjectID{}, false
+	}
+	role := res.Snapshot.Role
+	isTable := role == "table" || role == "tree table" ||
+		(role == "list" && strings.EqualFold(res.Snapshot.ToolkitName, "gtk") && containsInterface(res.Interfaces, ATSPITableIface)) ||
+		(role == "tree" && containsInterface(res.Interfaces, ATSPITableIface))
+	if !isTable && eventType != SelectionChangedEvent {
+		return ObjectID{}, false
+	}
+	if isTable && containsInterface(res.Interfaces, ATSPITableIface) {
+		values, _, err := run.registry.CallProvider(ctx, id.BusName, DBusCall{
+			BusName: id.BusName,
+			Path:    dbus.ObjectPath(id.Path),
+			Method:  ATSPITableGetSelectedRows,
+		}, a.captureTimeout())
+		if err != nil {
+			return ObjectID{}, false
+		}
+		rows, err := decodeInt32SliceReply(values, "Table.GetSelectedRows")
+		if err != nil || len(rows) != 1 {
+			return ObjectID{}, false
+		}
+	}
+	values, _, err := run.registry.CallProvider(ctx, id.BusName, DBusCall{
+		BusName: id.BusName,
+		Path:    dbus.ObjectPath(id.Path),
+		Method:  atspiSelectionGetSelectedChild,
+		Args:    []any{int32(0)},
+	}, a.captureTimeout())
+	if err != nil || len(values) != 1 {
+		return ObjectID{}, false
+	}
+	childID, ok := extractEventObjectRef(values[0], id.BusName)
+	if !ok {
+		return ObjectID{}, false
+	}
+	return childID, true
+}
+
+type cachedTreeEntry struct {
+	snapshot        Snapshot
+	canHaveChildren bool
+}
+
+func lookupTreeSnapshotEntry(tree *AccessibleTree, id ObjectID) (cachedTreeEntry, bool) {
 	if tree == nil || !id.Valid() {
-		return Snapshot{}, false
+		return cachedTreeEntry{}, false
 	}
 	tree.mu.RLock()
 	defer tree.mu.RUnlock()
 	entry, ok := tree.nodes[id]
 	if !ok {
-		return Snapshot{}, false
+		return cachedTreeEntry{}, false
 	}
 	snap := entry.snapshot
 	if len(snap.BrailleContext) == 0 && len(snap.SpeechContext) == 0 && entry.hasParent {
@@ -365,7 +916,21 @@ func lookupTreeSnapshot(tree *AccessibleTree, id ObjectID) (Snapshot, bool) {
 			snap.BrailleContext = ancestors
 		}
 	}
-	return snap, true
+	canHaveChildren := len(entry.children) > 0 ||
+		entry.childrenInvalid ||
+		entry.childrenUnavailable ||
+		entry.childrenTrimmed ||
+		(entry.snapshot.ChildCountKnown && entry.snapshot.ChildCount > 0) ||
+		entry.snapshot.TableRowCount > 0
+	return cachedTreeEntry{
+		snapshot:        snap,
+		canHaveChildren: canHaveChildren,
+	}, true
+}
+
+func lookupTreeSnapshot(tree *AccessibleTree, id ObjectID) (Snapshot, bool) {
+	entry, ok := lookupTreeSnapshotEntry(tree, id)
+	return entry.snapshot, ok
 }
 
 func eventBusName(raw ATSPIEvent) string {
@@ -406,7 +971,22 @@ func (a *GoAdapter) invalidateFromEvent(raw ATSPIEvent) []Repair {
 	}
 	var allRepairs []Repair
 	invalidated := false
-	for _, tree := range a.activeTrees() {
+	// Match legacy adapter_tree_native.go: semantic snapshot changes only
+	// invalidate documentTree; desktop/review and document-text trees remain
+	// usable until text, geometry, child, or lifecycle invalidation.
+	semanticOnly := mirrorEv.Kind == EventPropertyChanged || mirrorEv.Kind == EventStateChanged
+	var trees []*AccessibleTree
+	if semanticOnly {
+		a.stateMu.Lock()
+		docTree := a.documentTree
+		a.stateMu.Unlock()
+		if docTree != nil {
+			trees = []*AccessibleTree{docTree}
+		}
+	} else {
+		trees = a.activeTrees()
+	}
+	for _, tree := range trees {
 		repairs, mutated := applyMirrorEventToTree(tree, busName, mirrorEv)
 		if mutated {
 			invalidated = true
@@ -672,6 +1252,7 @@ func (a *GoAdapter) Stop(ctx context.Context) error {
 	a.activeRun = nil
 	hadTree := a.tree != nil || a.documentTree != nil || a.documentTextTree != nil
 	a.tree = nil
+	a.reviewBus = ""
 	a.documentTree = nil
 	a.documentTextTree = nil
 	a.foregroundWindow = ObjectID{}
@@ -949,6 +1530,7 @@ func (a *GoAdapter) handleCaptureRequest(run *goAdapterRun, req goCaptureRequest
 	isDocumentText := req.kind == goCaptureDocumentText
 
 	var prevTree *AccessibleTree
+	var prevReviewBus string
 	a.stateMu.Lock()
 	switch req.kind {
 	case goCaptureDocument:
@@ -957,12 +1539,13 @@ func (a *GoAdapter) handleCaptureRequest(run *goAdapterRun, req goCaptureRequest
 		prevTree = a.documentTextTree
 	default:
 		prevTree = a.tree
+		prevReviewBus = a.reviewBus
 	}
 	a.stateMu.Unlock()
 
 	var previous map[ObjectID]GoCachedNode
 	var isSettled func(ObjectID) bool
-	if prevTree != nil {
+	if prevTree != nil && (isDocument || prevReviewBus == req.reviewBus) {
 		if prevRoot, err := prevTree.Root(); err == nil && prevRoot.ID() == req.root {
 			previous = CachedNodesFromTree(prevTree)
 			isSettled = IsChildrenSettledChecker(prevTree)
@@ -1026,6 +1609,7 @@ func (a *GoAdapter) handleCaptureRequest(run *goAdapterRun, req goCaptureRequest
 		docTextTree = a.documentTextTree
 	default:
 		a.tree = tree
+		a.reviewBus = req.reviewBus
 	}
 	a.stateMu.Unlock()
 
@@ -1127,12 +1711,14 @@ func (a *GoAdapter) CaptureDesktop(ctx context.Context) (*AccessibleTree, error)
 	return a.submitCapture(ctx, goCaptureDesktop, root, "", "desktop")
 }
 
-// CaptureReviewWindow captures the focused application's window subtree.
+// CaptureReviewWindow captures the focused application's window subtree from
+// the desktop root, matching the legacy adapter's review capture contract.
 func (a *GoAdapter) CaptureReviewWindow(ctx context.Context, focus ObjectID) (*AccessibleTree, error) {
 	if !focus.Valid() {
 		return nil, errors.New("capture AT-SPI review window: invalid focus")
 	}
-	return a.submitCapture(ctx, goCaptureReviewWindow, focus, focus.BusName, "review window")
+	root := ObjectID{BusName: ATSPIRegistryBusName, Path: ATSPIRootPath}
+	return a.submitCapture(ctx, goCaptureReviewWindow, root, focus.BusName, "review window")
 }
 
 // CaptureDocument captures document semantics without full text range work.
@@ -1218,6 +1804,7 @@ func (a *GoAdapter) ResetSecureState() {
 	run := a.activeRun
 	hadTree := a.tree != nil || a.documentTree != nil || a.documentTextTree != nil
 	a.tree = nil
+	a.reviewBus = ""
 	a.documentTree = nil
 	a.documentTextTree = nil
 	a.foregroundWindow = ObjectID{}

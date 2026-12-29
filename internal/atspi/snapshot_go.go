@@ -9,6 +9,7 @@ import (
 	"crypto/sha256"
 	"errors"
 	"fmt"
+	"os"
 	"strconv"
 	"strings"
 	"sync"
@@ -55,6 +56,8 @@ type GoApplicationMetadata struct {
 	ApplicationName    string
 	ToolkitName        string
 	ApplicationVersion string
+	ApplicationPID     int
+	ApplicationProcess string
 }
 
 type cachedAppMetadata struct {
@@ -497,7 +500,7 @@ func (fetcher *GoSnapshotFetcher) FetchNode(ctx context.Context, id ObjectID, op
 		addOpt(optExtents, ATSPIComponentGetExtents, ATSPICoordScreen)
 	}
 	if wantTextCount {
-		addOpt(optCharCount, ATSPITextGetCharacterCount)
+		addOpt(optCharCount, dbusPropertiesGetMethod, ATSPITextIface, atspiTextCharacterCount)
 	}
 	if wantActions {
 		addOpt(optNActions, dbusPropertiesGetMethod, ATSPIActionIface, "NActions")
@@ -557,11 +560,9 @@ func (fetcher *GoSnapshotFetcher) FetchNode(ctx context.Context, id ObjectID, op
 					result.BoundsValid = true
 				}
 			case optCharCount:
-				if len(res.Values) == 1 {
-					if count, ok := asInt32(res.Values[0]); ok && count >= 0 {
-						result.Snapshot.CharacterCount = int(count)
-						charCountOK = true
-					}
+				if count, ok := decodeInt32Property(res.Values); ok && count >= 0 {
+					result.Snapshot.CharacterCount = int(count)
+					charCountOK = true
 				}
 			case optNActions:
 				if count, ok := decodeInt32Property(res.Values); ok && count > 0 {
@@ -739,6 +740,12 @@ func (fetcher *GoSnapshotFetcher) applyAppMetadata(result *GoNodeCaptureResult, 
 	if meta.ApplicationVersion != "" {
 		result.ApplicationVersion = fetcher.sanitizeField(meta.ApplicationVersion)
 	}
+	if meta.ApplicationPID > 0 {
+		result.Snapshot.ApplicationPID = meta.ApplicationPID
+	}
+	if meta.ApplicationProcess != "" {
+		result.Snapshot.ApplicationProcess = fetcher.sanitizeField(meta.ApplicationProcess)
+	}
 }
 
 func (fetcher *GoSnapshotFetcher) applyCachedApplicationMetadata(busName string, result *GoNodeCaptureResult) bool {
@@ -860,6 +867,31 @@ func (fetcher *GoSnapshotFetcher) populateApplicationMetadata(ctx context.Contex
 			meta.ToolkitName = val
 		case appPropVersion:
 			meta.ApplicationVersion = val
+		}
+	}
+
+	if shared := fetcher.Registry.sharedCaller(); shared != nil && id.BusName != "" && id.BusName != ATSPIRegistryBusName {
+		pidCtx, pidCancel := context.WithTimeout(ctx, fetcher.timeout())
+		pidVals, pidErr := shared.Call(pidCtx, DBusCall{
+			BusName: DBusDaemonBusName,
+			Path:    dbus.ObjectPath(DBusDaemonPath),
+			Method:  DBusDaemonInterface + ".GetConnectionUnixProcessID",
+			Args:    []any{id.BusName},
+		})
+		pidCancel()
+		if pidErr != nil {
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			kind := ClassifyDBusError(pidErr)
+			if kind == DBusErrorServiceGone || kind == DBusErrorUnanswered {
+				transientFailure = true
+			}
+		} else if len(pidVals) == 1 {
+			if pid, ok := unwrapVariant(pidVals[0]).(uint32); ok && pid > 0 {
+				meta.ApplicationPID = int(pid)
+				meta.ApplicationProcess = readProcessComm(meta.ApplicationPID)
+			}
 		}
 	}
 
@@ -1236,6 +1268,17 @@ func decodeStringSliceReply(values []any) ([]string, bool) {
 	default:
 		return nil, false
 	}
+}
+
+func readProcessComm(pid int) string {
+	if pid <= 0 {
+		return ""
+	}
+	content, err := os.ReadFile(fmt.Sprintf("/proc/%d/comm", pid))
+	if err != nil {
+		return ""
+	}
+	return strings.TrimSpace(string(content))
 }
 
 func decodeRowColumnSpan(values []any) (row, col, rowSpan, colSpan int32, ok bool) {

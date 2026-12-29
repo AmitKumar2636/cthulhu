@@ -24,8 +24,9 @@ const (
 	CacheInterface            = "org.a11y.atspi.Cache"
 	CachePath                 = "/org/a11y/atspi/cache"
 	CacheGetItemsMethod       = "org.a11y.atspi.Cache.GetItems"
-	atspiCacheItemFieldCount  = 10
-	atspiObjectReferenceField = 2
+	atspiCacheItemFieldCount       = 10
+	atspiLegacyCacheItemFieldCount = 9
+	atspiObjectReferenceField      = 2
 )
 
 var (
@@ -46,6 +47,7 @@ type CacheItem struct {
 	Parent        DBusObjRef
 	IndexInParent int32
 	ChildCount    int32
+	Children      []DBusObjRef
 	Interfaces    []string
 	Name          string
 	Role          uint32
@@ -188,7 +190,7 @@ func DecodeCacheItems(raw []any) ([]CacheItem, error) {
 }
 
 func isCacheItemTuple(value []any) bool {
-	if len(value) != atspiCacheItemFieldCount {
+	if len(value) != atspiCacheItemFieldCount && len(value) != atspiLegacyCacheItemFieldCount {
 		return false
 	}
 	object, ok := value[0].([]any)
@@ -200,8 +202,8 @@ func decodeCacheItem(raw any) (CacheItem, error) {
 	if !ok {
 		return CacheItem{}, fmt.Errorf("item has type %T, want tuple", raw)
 	}
-	if len(fields) != atspiCacheItemFieldCount {
-		return CacheItem{}, fmt.Errorf("item has %d fields, want %d", len(fields), atspiCacheItemFieldCount)
+	if len(fields) != atspiCacheItemFieldCount && len(fields) != atspiLegacyCacheItemFieldCount {
+		return CacheItem{}, fmt.Errorf("item has %d fields, want %d or %d", len(fields), atspiCacheItemFieldCount, atspiLegacyCacheItemFieldCount)
 	}
 	object, err := decodeDBusObjRef(fields[0])
 	if err != nil {
@@ -215,33 +217,50 @@ func decodeCacheItem(raw any) (CacheItem, error) {
 	if err != nil {
 		return CacheItem{}, fmt.Errorf("parent: %w", err)
 	}
-	indexInParent, ok := fields[3].(int32)
-	if !ok {
-		return CacheItem{}, fmt.Errorf("index in parent has type %T, want int32", fields[3])
+	var (
+		indexInParent int32
+		childCount    int32
+		children      []DBusObjRef
+		tailOffset    int
+	)
+	if len(fields) == atspiCacheItemFieldCount {
+		indexInParent, ok = fields[3].(int32)
+		if !ok {
+			return CacheItem{}, fmt.Errorf("index in parent has type %T, want int32", fields[3])
+		}
+		childCount, ok = fields[4].(int32)
+		if !ok {
+			return CacheItem{}, fmt.Errorf("child count has type %T, want int32", fields[4])
+		}
+		tailOffset = 5
+	} else {
+		children, err = decodeDBusObjRefSlice(fields[3])
+		if err != nil {
+			return CacheItem{}, fmt.Errorf("children: %w", err)
+		}
+		indexInParent = -1
+		childCount = int32(len(children))
+		tailOffset = 4
 	}
-	childCount, ok := fields[4].(int32)
+	interfaces, ok := fields[tailOffset].([]string)
 	if !ok {
-		return CacheItem{}, fmt.Errorf("child count has type %T, want int32", fields[4])
+		return CacheItem{}, fmt.Errorf("interfaces have type %T, want []string", fields[tailOffset])
 	}
-	interfaces, ok := fields[5].([]string)
+	name, ok := fields[tailOffset+1].(string)
 	if !ok {
-		return CacheItem{}, fmt.Errorf("interfaces have type %T, want []string", fields[5])
+		return CacheItem{}, fmt.Errorf("name has type %T, want string", fields[tailOffset+1])
 	}
-	name, ok := fields[6].(string)
+	role, ok := fields[tailOffset+2].(uint32)
 	if !ok {
-		return CacheItem{}, fmt.Errorf("name has type %T, want string", fields[6])
+		return CacheItem{}, fmt.Errorf("role has type %T, want uint32", fields[tailOffset+2])
 	}
-	role, ok := fields[7].(uint32)
+	description, ok := fields[tailOffset+3].(string)
 	if !ok {
-		return CacheItem{}, fmt.Errorf("role has type %T, want uint32", fields[7])
+		return CacheItem{}, fmt.Errorf("description has type %T, want string", fields[tailOffset+3])
 	}
-	description, ok := fields[8].(string)
+	states, ok := fields[tailOffset+4].([]uint32)
 	if !ok {
-		return CacheItem{}, fmt.Errorf("description has type %T, want string", fields[8])
-	}
-	states, ok := fields[9].([]uint32)
-	if !ok {
-		return CacheItem{}, fmt.Errorf("states have type %T, want []uint32", fields[9])
+		return CacheItem{}, fmt.Errorf("states have type %T, want []uint32", fields[tailOffset+4])
 	}
 	return CacheItem{
 		Object:        object,
@@ -249,12 +268,40 @@ func decodeCacheItem(raw any) (CacheItem, error) {
 		Parent:        parent,
 		IndexInParent: indexInParent,
 		ChildCount:    childCount,
+		Children:      children,
 		Interfaces:    interfaces,
 		Name:          name,
 		Role:          role,
 		Description:   description,
 		States:        states,
 	}, nil
+}
+
+func decodeDBusObjRefSlice(raw any) ([]DBusObjRef, error) {
+	switch entries := raw.(type) {
+	case []any:
+		refs := make([]DBusObjRef, 0, len(entries))
+		for index, entry := range entries {
+			ref, err := decodeDBusObjRef(entry)
+			if err != nil {
+				return nil, fmt.Errorf("child %d: %w", index, err)
+			}
+			refs = append(refs, ref)
+		}
+		return refs, nil
+	case [][]any:
+		refs := make([]DBusObjRef, 0, len(entries))
+		for index, entry := range entries {
+			ref, err := decodeDBusObjRef(entry)
+			if err != nil {
+				return nil, fmt.Errorf("child %d: %w", index, err)
+			}
+			refs = append(refs, ref)
+		}
+		return refs, nil
+	default:
+		return nil, fmt.Errorf("children have type %T, want []any or [][]any", raw)
+	}
 }
 
 func decodeDBusObjRef(raw any) (DBusObjRef, error) {
@@ -311,6 +358,9 @@ func FetchCacheItems(ctx context.Context, conn *dbus.Conn, busName string) ([]Ca
 
 // DialP2P connects directly to a peer-to-peer AT-SPI D-Bus address and
 // authenticates without sending Hello to a bus daemon.
+//
+// ctx bounds only the dial and authentication attempts; canceling ctx after
+// DialP2P returns does not close the returned connection.
 func DialP2P(ctx context.Context, address string) (*dbus.Conn, error) {
 	if strings.TrimSpace(address) == "" {
 		return nil, errors.New("AT-SPI D-Bus address is empty")
@@ -327,7 +377,7 @@ func DialP2P(ctx context.Context, address string) (*dbus.Conn, error) {
 	}
 	dialed := make(chan dialResult, 1)
 	go func() {
-		conn, err := dbus.Dial(address, dbus.WithContext(ctx))
+		conn, err := dbus.Dial(address)
 		dialed <- dialResult{conn: conn, err: err}
 	}()
 	var conn *dbus.Conn

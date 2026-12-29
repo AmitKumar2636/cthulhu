@@ -164,27 +164,27 @@ func TestWireAttributesStatesAndGeometry(t *testing.T) {
 		t.Fatalf("wrong attribute map error = %v", err)
 	}
 
-	stateSet, err := DecodeStateSet([]uint32{ATSPIStateFocused, ATSPIStateShowing})
+	stateSet, err := DecodeStateSet([]uint32{(1 << ATSPIStateFocused) | (1 << ATSPIStateShowing), 0})
 	if err != nil {
 		t.Fatal(err)
 	}
 	if !stateSet.Has(ATSPIStateFocused) || !stateSet.HasState(ATSPIStateShowing) {
 		t.Fatal("decoded state bits missing")
 	}
-	if stateSet.Has(ATSPIStateSelected) || stateSet.Has(ATSPIStateLastDefined) || stateSet.Has(1000) {
-		t.Fatal("state set reported unset, sentinel, or out-of-range state")
+	if stateSet.Has(ATSPIStateInvalid) || stateSet.Has(ATSPIStateSelected) || stateSet.Has(ATSPIStateLastDefined) || stateSet.Has(1000) {
+		t.Fatal("state set reported unset, invalid, sentinel, or out-of-range state")
 	}
 	if stateSet.Empty() || !(ATSPIStateSet{}).Empty() {
 		t.Fatal("state set Empty mismatch")
 	}
-	stateSet, err = DecodeStateSet([]any{uint32(ATSPIStateVisible)})
-	if err != nil || !stateSet.Has(ATSPIStateVisible) {
+	stateSet, err = DecodeStateSet([]any{uint32(1 << ATSPIStateVisible), uint32(1 << (ATSPIStateReadOnly - 32))})
+	if err != nil || !stateSet.Has(ATSPIStateVisible) || !stateSet.Has(ATSPIStateReadOnly) {
 		t.Fatalf("DecodeStateSet any = %#v, %v", stateSet, err)
 	}
 	if _, err := DecodeStateSet([]any{int32(1)}); !errors.Is(err, ErrWireMalformed) {
 		t.Fatalf("malformed state set error = %v", err)
 	}
-	if values, err := DecodeStateSetValues([]any{[]uint32{ATSPIStateEnabled}}); err != nil || !values.Has(ATSPIStateEnabled) {
+	if values, err := DecodeStateSetValues([]any{[]uint32{1 << ATSPIStateEnabled, 0}}); err != nil || !values.Has(ATSPIStateEnabled) {
 		t.Fatalf("DecodeStateSetValues = %#v, %v", values, err)
 	}
 	if _, err := DecodeStateSetValues(nil); !errors.Is(err, ErrWireMalformed) {
@@ -553,4 +553,92 @@ func TestWireVariantUnwrappingAndAttributesMatch(t *testing.T) {
 	if _, err := DecodeEventProperties("bad"); !errors.Is(err, ErrWireMalformed) {
 		t.Fatalf("bad event properties error = %v", err)
 	}
+}
+
+func TestWireStateSetBitmask(t *testing.T) {
+	t.Run("caja live payload", func(t *testing.T) {
+		set := NewATSPIStateSet([]uint32{0x43000100, 0})
+		if set.Empty() {
+			t.Fatal("expected non-empty state set for caja")
+		}
+		for _, want := range []uint32{ATSPIStateEnabled, ATSPIStateSensitive, ATSPIStateShowing, ATSPIStateVisible} {
+			if !set.Has(want) {
+				t.Errorf("missing expected state %d (%s)", want, ATSPIStateNickName(want))
+			}
+		}
+		for _, unwanted := range []uint32{ATSPIStateInvalid, ATSPIStateFocusable, ATSPIStateFocused, ATSPIStateDefunct, ATSPIStateReadOnly} {
+			if set.Has(unwanted) {
+				t.Errorf("unexpected state %d (%s)", unwanted, ATSPIStateNickName(unwanted))
+			}
+		}
+		var snap Snapshot
+		applyStateSetToSnapshot(&snap, set)
+		if !snap.StatesKnown || !snap.SensitiveKnown || !snap.Sensitive || !snap.Showing || !snap.Visible || snap.Focusable || snap.Invalid || snap.Defunct {
+			t.Fatalf("unexpected snapshot from caja state mask: %+v", snap)
+		}
+	})
+
+	t.Run("mate-terminal live payload", func(t *testing.T) {
+		set, err := DecodeStateSetValues([]any{[]uint32{0x43000900, 0}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, want := range []uint32{ATSPIStateEnabled, ATSPIStateFocusable, ATSPIStateSensitive, ATSPIStateShowing, ATSPIStateVisible} {
+			if !set.Has(want) {
+				t.Errorf("missing expected state %d (%s)", want, ATSPIStateNickName(want))
+			}
+		}
+		for _, unwanted := range []uint32{ATSPIStateInvalid, ATSPIStateFocused, ATSPIStateDefunct} {
+			if set.Has(unwanted) {
+				t.Errorf("unexpected state %d (%s)", unwanted, ATSPIStateNickName(unwanted))
+			}
+		}
+		var snap Snapshot
+		applyStateSetToSnapshot(&snap, set)
+		if !snap.StatesKnown || !snap.Sensitive || !snap.Focusable || !snap.Showing || !snap.Visible || snap.Invalid {
+			t.Fatalf("unexpected snapshot from mate-terminal state mask: %+v", snap)
+		}
+	})
+
+	t.Run("empty root payload", func(t *testing.T) {
+		set := NewATSPIStateSet([]uint32{0, 0})
+		if !set.Empty() {
+			t.Fatalf("expected empty state set for [0, 0], got %#v", set)
+		}
+		if set.Has(ATSPIStateInvalid) {
+			t.Fatal("[0, 0] must not set ATSPIStateInvalid")
+		}
+		var snap Snapshot
+		applyStateSetToSnapshot(&snap, set)
+		if !snap.StatesKnown || snap.Invalid || snap.Defunct || snap.Visible || snap.Showing || snap.Sensitive {
+			t.Fatalf("unexpected snapshot from [0, 0]: %+v", snap)
+		}
+	})
+
+	t.Run("high word bits 32..63", func(t *testing.T) {
+		high := uint32(1<<(ATSPIStateIndeterminate-32)) |
+			uint32(1<<(ATSPIStateHasPopup-32)) |
+			uint32(1<<(ATSPIStateReadOnly-32)) |
+			uint32(1<<(ATSPIStateLastDefined-32))
+		set := NewATSPIStateSet([]uint32{0, high, 0, 0, 0xffffffff})
+		if set.Empty() {
+			t.Fatal("expected non-empty state set for high-word bits")
+		}
+		for _, want := range []uint32{ATSPIStateIndeterminate, ATSPIStateHasPopup, ATSPIStateReadOnly} {
+			if !set.Has(want) {
+				t.Errorf("missing expected high-word state %d (%s)", want, ATSPIStateNickName(want))
+			}
+		}
+		if set.Has(ATSPIStateLastDefined) {
+			t.Fatal("sentinel ATSPIStateLastDefined must report false from Has")
+		}
+		if set.Has(ATSPIStateInvalid) || set.Has(ATSPIStateEnabled) {
+			t.Fatal("unexpected low-word state set from high-word input")
+		}
+		var snap Snapshot
+		applyStateSetToSnapshot(&snap, set)
+		if !snap.Indeterminate || !snap.HasPopup || !snap.ReadOnly || snap.Invalid {
+			t.Fatalf("unexpected snapshot from high-word mask: %+v", snap)
+		}
+	})
 }

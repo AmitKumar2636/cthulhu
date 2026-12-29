@@ -29,7 +29,7 @@ func benchCacheRawItems(count int) []any {
 	rootPath := dbus.ObjectPath(ATSPIRootPath)
 	parentPath := dbus.ObjectPath("/org/a11y/atspi/accessible/1")
 	ifaces := []string{ATSPIAccessibleIface, ATSPIComponentIface, ATSPIActionIface}
-	states := []uint32{ATSPIStateVisible, ATSPIStateShowing, ATSPIStateSensitive, ATSPIStateFocusable}
+	states := encodeTestStateWords(ATSPIStateVisible, ATSPIStateShowing, ATSPIStateSensitive, ATSPIStateFocusable)
 
 	raw := make([]any, count)
 	for i := range count {
@@ -268,7 +268,7 @@ func newBenchSnapshotCaller(bus string, child1, child2 ObjectID) *benchSnapshotC
 		parent:     []any{dbus.MakeVariant([]any{bus, dbus.ObjectPath(ATSPIRootPath)})},
 		role:       []any{ATSPIRoleTable},
 		roleName:   []any{"table"},
-		state:      []any{[]uint32{ATSPIStateVisible, ATSPIStateShowing, ATSPIStateSensitive}},
+		state:      []any{encodeTestStateWords(ATSPIStateVisible, ATSPIStateShowing, ATSPIStateSensitive)},
 		attrs:      []any{map[string]string{"tag": "table", "id": "data-grid", "display": "table"}},
 		ifaces:     []any{[]string{ATSPIAccessibleIface, ATSPIComponentIface, ATSPIValueIface, ATSPITableIface, ATSPIActionIface}},
 		children: []any{[]any{
@@ -389,7 +389,7 @@ func BenchmarkGoSnapshotFetch(b *testing.B) {
 			Name:        "Data Grid",
 			Role:        ATSPIRoleTable,
 			Description: "Primary results table",
-			States:      []uint32{ATSPIStateVisible, ATSPIStateShowing, ATSPIStateSensitive},
+			States:      encodeTestStateWords(ATSPIStateVisible, ATSPIStateShowing, ATSPIStateSensitive),
 		}})
 		if err != nil {
 			b.Fatalf("CompleteGetItems failed: %v", err)

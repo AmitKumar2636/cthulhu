@@ -437,15 +437,29 @@ func TestGoAdapterProtocolVersion(t *testing.T) {
 
 func TestGoAdapterCaptureAndResetSecureState(t *testing.T) {
 	var resets atomic.Int32
+	desktopID := ObjectID{BusName: ATSPIRegistryBusName, Path: ATSPIRootPath}
 	rootID := ObjectID{BusName: ":1.42", Path: "/org/a11y/atspi/accessible/root"}
+	desktopHandler := handleSimpleAccessible(
+		ATSPIRoleDesktopFrame,
+		"main",
+		[]DBusObjRef{{BusName: rootID.BusName, Path: dbus.ObjectPath(rootID.Path)}},
+		[]uint32{0},
+	)
 	accessibleHandler := handleSimpleAccessible(ATSPIRoleDocumentWeb, "Example", nil, []uint32{0})
 
 	caller := makeFakeATSPICaller(func(ctx context.Context, call DBusCall) ([]any, error) {
 		if vals, err, ok := handleRegistryAndMatch(call); ok {
 			return vals, err
 		}
-		if vals, err, ok := accessibleHandler(call); ok {
-			return vals, err
+		if call.BusName == desktopID.BusName && string(call.Path) == desktopID.Path {
+			if vals, err, ok := desktopHandler(call); ok {
+				return vals, err
+			}
+		}
+		if call.BusName == rootID.BusName && string(call.Path) == rootID.Path {
+			if vals, err, ok := accessibleHandler(call); ok {
+				return vals, err
+			}
 		}
 		return nil, dbus.Error{Name: "org.freedesktop.DBus.Error.UnknownMethod"}
 	})
@@ -491,6 +505,231 @@ func TestGoAdapterCaptureAndResetSecureState(t *testing.T) {
 	}
 	if resets.Load() != 1 {
 		t.Fatalf("OnReset count = %d, want 1", resets.Load())
+	}
+}
+
+func TestGoAdapterCaptureReviewWindow(t *testing.T) {
+	desktopID := ObjectID{BusName: ATSPIRegistryBusName, Path: ATSPIRootPath}
+	appBus := ":1.42"
+	otherBus := ":1.99"
+	appID := ObjectID{BusName: appBus, Path: "/org/a11y/atspi/accessible/root"}
+	frameID := ObjectID{BusName: appBus, Path: "/org/a11y/atspi/accessible/frame"}
+	focusID := ObjectID{BusName: appBus, Path: "/org/a11y/atspi/accessible/focus"}
+	otherAppID := ObjectID{BusName: otherBus, Path: "/org/a11y/atspi/accessible/root"}
+
+	makeNodeHandler := func(role uint32, roleName, name string, children []DBusObjRef, states []uint32, ifaces []string) func(DBusCall) ([]any, error, bool) {
+		base := handleSimpleAccessible(role, name, children, states)
+		return func(call DBusCall) ([]any, error, bool) {
+			switch call.Method {
+			case ATSPIAccessibleGetRoleName:
+				return []any{roleName}, nil, true
+			case ATSPIAccessibleGetInterfaces:
+				return []any{ifaces}, nil, true
+			default:
+				return base(call)
+			}
+		}
+	}
+	var otherCalls atomic.Int32
+	var focusBoundsCalls atomic.Int32
+	desktopHandler := makeNodeHandler(
+		ATSPIRoleDesktopFrame,
+		"desktop frame",
+		"main",
+		[]DBusObjRef{
+			{BusName: otherAppID.BusName, Path: dbus.ObjectPath(otherAppID.Path)},
+			{BusName: appID.BusName, Path: dbus.ObjectPath(appID.Path)},
+		},
+		[]uint32{0},
+		[]string{ATSPIAccessibleIface},
+	)
+	appHandler := makeNodeHandler(
+		ATSPIRoleApplication,
+		"application",
+		"Probe",
+		[]DBusObjRef{{BusName: frameID.BusName, Path: dbus.ObjectPath(frameID.Path)}},
+		[]uint32{0},
+		[]string{ATSPIAccessibleIface},
+	)
+	frameHandler := makeNodeHandler(
+		ATSPIRoleFrame,
+		"frame",
+		"Probe Window",
+		[]DBusObjRef{{BusName: focusID.BusName, Path: dbus.ObjectPath(focusID.Path)}},
+		encodeTestStateWords(ATSPIStateVisible, ATSPIStateShowing),
+		[]string{ATSPIAccessibleIface, ATSPIComponentIface},
+	)
+	focusHandler := makeNodeHandler(
+		ATSPIRoleText,
+		"text",
+		"Review text probe",
+		nil,
+		encodeTestStateWords(ATSPIStateVisible, ATSPIStateShowing),
+		[]string{ATSPIAccessibleIface, ATSPIComponentIface},
+	)
+
+	caller := makeFakeATSPICaller(func(ctx context.Context, call DBusCall) ([]any, error) {
+		if vals, err, ok := handleRegistryAndMatch(call); ok {
+			return vals, err
+		}
+		if call.BusName == otherBus {
+			otherCalls.Add(1)
+			return nil, dbus.Error{Name: "org.freedesktop.DBus.Error.NoReply"}
+		}
+		if call.BusName == appBus && string(call.Path) == focusID.Path && call.Method == ATSPIComponentGetExtents {
+			focusBoundsCalls.Add(1)
+			return []any{[]any{int32(10), int32(20), int32(200), int32(100)}}, nil
+		}
+		if call.BusName == desktopID.BusName && string(call.Path) == desktopID.Path {
+			if vals, err, ok := desktopHandler(call); ok {
+				return vals, err
+			}
+		}
+		if call.BusName == appBus {
+			switch string(call.Path) {
+			case appID.Path:
+				if vals, err, ok := appHandler(call); ok {
+					return vals, err
+				}
+			case frameID.Path:
+				if vals, err, ok := frameHandler(call); ok {
+					return vals, err
+				}
+			case focusID.Path:
+				if vals, err, ok := focusHandler(call); ok {
+					return vals, err
+				}
+			}
+		}
+		return nil, dbus.Error{Name: "org.freedesktop.DBus.Error.UnknownMethod"}
+	})
+
+	adapter := NewGoAdapter(GoAdapterConfig{
+		Transport: GoBackendTransport{
+			Shared:  caller,
+			Signals: make(chan *dbus.Signal, 4),
+		},
+		EventTypes:         []string{},
+		CachePrepareBudget: 20 * time.Millisecond,
+	})
+	ctx := context.Background()
+	if err := adapter.Start(ctx); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	defer func() { _ = adapter.Stop(ctx) }()
+
+	// Seed desktop tree with focus bus filtered only to appBus after a review capture.
+	tree, err := adapter.CaptureReviewWindow(ctx, focusID)
+	if err != nil {
+		t.Fatalf("CaptureReviewWindow: %v", err)
+	}
+	if otherCalls.Load() != 0 {
+		t.Fatalf("CaptureReviewWindow queried unrelated bus %q %d times", otherBus, otherCalls.Load())
+	}
+	snapshot, err := tree.ReviewWindow(ctx, focusID)
+	if err != nil {
+		t.Fatalf("ReviewWindow: %v", err)
+	}
+	if len(snapshot.Nodes) != 2 || snapshot.Nodes[0].Snapshot.ID() != frameID || snapshot.Nodes[1].Snapshot.ID() != focusID {
+		t.Fatalf("ReviewWindow nodes = %#v", snapshot.Nodes)
+	}
+	if !snapshot.Nodes[1].Geometry.BoundsKnown {
+		t.Fatal("ReviewWindow focus node missing bounds")
+	}
+
+	// Ensure a prior CaptureDesktop (no bounds) does not suppress bounds fetching
+	// on a subsequent CaptureReviewWindow.
+	adapter.stateMu.Lock()
+	noBoundsTree, err := NewAccessibleTree(desktopID, []TreeNode{
+		{Snapshot: Snapshot{BusName: desktopID.BusName, Path: desktopID.Path, Role: "desktop frame"}, Children: []ObjectID{appID}},
+		{Snapshot: Snapshot{BusName: appID.BusName, Path: appID.Path, Role: "application"}, Children: []ObjectID{frameID}},
+		{Snapshot: Snapshot{BusName: frameID.BusName, Path: frameID.Path, Role: "frame"}, Children: []ObjectID{focusID}, Geometry: Geometry{VisibilityKnown: true, Visible: true, Showing: true}},
+		{Snapshot: Snapshot{BusName: focusID.BusName, Path: focusID.Path, Role: "text"}, Geometry: Geometry{VisibilityKnown: true, Visible: true, Showing: true}},
+	})
+	if err != nil {
+		adapter.stateMu.Unlock()
+		t.Fatalf("NewAccessibleTree: %v", err)
+	}
+	adapter.tree = noBoundsTree
+	adapter.reviewBus = ""
+	adapter.stateMu.Unlock()
+
+	before := focusBoundsCalls.Load()
+	tree, err = adapter.CaptureReviewWindow(ctx, focusID)
+	if err != nil {
+		t.Fatalf("CaptureReviewWindow after CaptureDesktop: %v", err)
+	}
+	if focusBoundsCalls.Load() <= before {
+		t.Fatal("CaptureReviewWindow reused bounds-less desktop cache instead of fetching bounds")
+	}
+	snapshot, err = tree.ReviewWindow(ctx, focusID)
+	if err != nil {
+		t.Fatalf("ReviewWindow after CaptureDesktop: %v", err)
+	}
+	if !snapshot.Nodes[1].Geometry.BoundsKnown {
+		t.Fatal("ReviewWindow after CaptureDesktop missing bounds")
+	}
+}
+
+func TestGoAdapterSemanticInvalidationOnlyAffectsDocumentTree(t *testing.T) {
+	bus := ":1.55"
+	rootID := ObjectID{BusName: bus, Path: "/org/a11y/atspi/accessible/root"}
+	itemID := ObjectID{BusName: bus, Path: "/org/a11y/atspi/accessible/item"}
+	makeTree := func() *AccessibleTree {
+		tree, err := NewAccessibleTree(rootID, []TreeNode{
+			{Snapshot: Snapshot{BusName: bus, Path: rootID.Path, Role: "document web", Name: "Doc"}, Children: []ObjectID{itemID}},
+			{Snapshot: Snapshot{BusName: bus, Path: itemID.Path, Role: "push button", Name: "Button"}},
+		})
+		if err != nil {
+			t.Fatalf("NewAccessibleTree: %v", err)
+		}
+		return tree
+	}
+
+	adapter := NewGoAdapter(GoAdapterConfig{EventTypes: []string{}})
+	desktopTree := makeTree()
+	docTree := makeTree()
+	docTextTree := makeTree()
+	adapter.stateMu.Lock()
+	adapter.tree = desktopTree
+	adapter.documentTree = docTree
+	adapter.documentTextTree = docTextTree
+	adapter.stateMu.Unlock()
+
+	desktopRef, _ := desktopTree.Reference(itemID)
+	docRef, _ := docTree.Reference(itemID)
+	docTextRef, _ := docTextTree.Reference(itemID)
+
+	// Non-semantic ATK/GObject property changes must not invalidate any tree.
+	for _, prop := range []string{"widget", "renderer", "accessible-parent"} {
+		adapter.invalidateFromEvent(ATSPIEvent{
+			Type:   "object:property-change:" + prop,
+			Source: ATSPIObjectReference{BusName: bus, Path: dbus.ObjectPath(itemID.Path)},
+		})
+	}
+	if _, err := docTree.Resolve(docRef); err != nil {
+		t.Fatalf("non-semantic property change invalidated documentTree: %v", err)
+	}
+	if _, err := desktopTree.Resolve(desktopRef); err != nil {
+		t.Fatalf("non-semantic property change invalidated desktopTree: %v", err)
+	}
+	if _, err := docTextTree.Resolve(docTextRef); err != nil {
+		t.Fatalf("non-semantic property change invalidated docTextTree: %v", err)
+	}
+
+	// Semantic property/state changes invalidate documentTree only, matching legacy.
+	adapter.invalidateFromEvent(ATSPIEvent{
+		Type:   AccessibleNameEvent,
+		Source: ATSPIObjectReference{BusName: bus, Path: dbus.ObjectPath(itemID.Path)},
+	})
+	if _, err := docTree.Resolve(docRef); !errors.Is(err, ErrStaleSnapshot) {
+		t.Fatalf("docTree Resolve = %v, want ErrStaleSnapshot", err)
+	}
+	if _, err := desktopTree.Resolve(desktopRef); err != nil {
+		t.Fatalf("semantic event invalidated desktopTree: %v", err)
+	}
+	if _, err := docTextTree.Resolve(docTextRef); err != nil {
+		t.Fatalf("semantic event invalidated docTextTree: %v", err)
 	}
 }
 
@@ -631,8 +870,11 @@ func TestGoAdapterM3EndToEnd(t *testing.T) {
 	docChild := ObjectID{BusName: fgBus, Path: "/org/a11y/atspi/accessible/item"}
 	fgWin := ObjectID{BusName: fgBus, Path: "/org/a11y/atspi/accessible/fgwin"}
 	fgTab := ObjectID{BusName: fgBus, Path: "/org/a11y/atspi/accessible/fgtab"}
+	fgTable := ObjectID{BusName: fgBus, Path: "/org/a11y/atspi/accessible/table"}
 	bgWin := ObjectID{BusName: bgBus, Path: "/org/a11y/atspi/accessible/bgwin"}
 	bgBtn := ObjectID{BusName: bgBus, Path: "/org/a11y/atspi/accessible/bgbtn"}
+	bgAnn := ObjectID{BusName: bgBus, Path: "/org/a11y/atspi/accessible/announcement"}
+	desktopRoot := ObjectID{BusName: ATSPIRegistryBusName, Path: ATSPIRootPath}
 
 	rootHandler := handleSimpleAccessible(
 		ATSPIRoleDocumentWeb,
@@ -699,10 +941,14 @@ func TestGoAdapterM3EndToEnd(t *testing.T) {
 		t.Fatal("expected freshly captured document root to have settled children")
 	}
 
-	fgTree, err := NewAccessibleTree(fgWin, []TreeNode{
+	desktopTree, err := NewAccessibleTree(desktopRoot, []TreeNode{
+		{
+			Snapshot: Snapshot{BusName: desktopRoot.BusName, Path: desktopRoot.Path, Role: "desktop frame", Name: "main"},
+			Children: []ObjectID{fgWin, bgWin},
+		},
 		{
 			Snapshot: Snapshot{BusName: fgWin.BusName, Path: fgWin.Path, Role: "frame", Name: "Browser", ApplicationName: "Firefox"},
-			Children: []ObjectID{fgTab},
+			Children: []ObjectID{fgTab, fgTable},
 		},
 		{
 			Snapshot: Snapshot{
@@ -716,24 +962,31 @@ func TestGoAdapterM3EndToEnd(t *testing.T) {
 				StatesKnown:     true,
 			},
 		},
-	})
-	if err != nil {
-		t.Fatalf("NewAccessibleTree(fg): %v", err)
-	}
-	bgTree, err := NewAccessibleTree(bgWin, []TreeNode{
+		{
+			Snapshot: Snapshot{
+				BusName:         fgTable.BusName,
+				Path:            fgTable.Path,
+				Role:            "table",
+				Name:            "Table",
+				ApplicationName: "Firefox",
+			},
+		},
 		{
 			Snapshot: Snapshot{BusName: bgWin.BusName, Path: bgWin.Path, Role: "frame", Name: "Background", ApplicationName: "BackgroundApp"},
-			Children: []ObjectID{bgBtn},
+			Children: []ObjectID{bgBtn, bgAnn},
 		},
 		{
 			Snapshot: Snapshot{BusName: bgBtn.BusName, Path: bgBtn.Path, Role: "push button", Name: "BG Button", ApplicationName: "BackgroundApp"},
 		},
+		{
+			Snapshot: Snapshot{BusName: bgAnn.BusName, Path: bgAnn.Path, Role: "alert", Name: "Background alert", ApplicationName: "BackgroundApp"},
+		},
 	})
 	if err != nil {
-		t.Fatalf("NewAccessibleTree(bg): %v", err)
+		t.Fatalf("NewAccessibleTree(desktop): %v", err)
 	}
 	adapter.stateMu.Lock()
-	adapter.tree = bgTree
+	adapter.tree = desktopTree
 	adapter.stateMu.Unlock()
 
 	adapter.Filter().SetForeground(GoForegroundState{
@@ -851,9 +1104,6 @@ func TestGoAdapterM3EndToEnd(t *testing.T) {
 	}
 
 	// Verify OnSelectedTab hooks run.selectedTabs.Remember using active tree metadata.
-	adapter.stateMu.Lock()
-	adapter.tree = fgTree
-	adapter.stateMu.Unlock()
 	run := adapter.currentRun()
 	if run == nil {
 		t.Fatal("active run is nil")
@@ -933,4 +1183,454 @@ func TestGoAdapterM3EndToEnd(t *testing.T) {
 		t.Fatalf("Stop: %v", err)
 	}
 	waitForGoroutinesAtMost(t, baseline, 0)
+}
+
+func TestGoAdapterEnrichCacheMissLiveEvents(t *testing.T) {
+	baseline := runtime.NumGoroutine()
+	bus := ":1.live"
+	entryPath := "/org/a11y/atspi/accessible/entry"
+	rowPath := "/org/a11y/atspi/accessible/row"
+	appPath := "/org/a11y/atspi/accessible/root"
+
+	var sawChildren, sawExtents, sawText, sawActions atomic.Bool
+	caller := makeFakeATSPICaller(func(ctx context.Context, call DBusCall) ([]any, error) {
+		if vals, err, ok := handleRegistryAndMatch(call); ok {
+			return vals, err
+		}
+		switch call.Method {
+		case ATSPIAccessibleGetChildren:
+			sawChildren.Store(true)
+		case ATSPIComponentGetExtents:
+			sawExtents.Store(true)
+		case ATSPITextGetText:
+			sawText.Store(true)
+		case ATSPIApplicationBusAddress:
+			return nil, dbus.Error{Name: "org.freedesktop.DBus.Error.UnknownMethod"}
+		case ATSPIAccessibleGetApplication:
+			return []any{[]any{bus, dbus.ObjectPath(appPath)}}, nil
+		case dbusPropertiesGetMethod:
+			if len(call.Args) == 2 {
+				iface, _ := call.Args[0].(string)
+				prop, _ := call.Args[1].(string)
+				if iface == ATSPIActionIface && prop == "NActions" {
+					sawActions.Store(true)
+				}
+				if iface == ATSPIApplicationIface && prop == "ToolkitName" {
+					return []any{dbus.MakeVariant("GTK")}, nil
+				}
+				if iface == ATSPIAccessibleIface && string(call.Path) == appPath && prop == "Name" {
+					return []any{dbus.MakeVariant("ProbeApp")}, nil
+				}
+				if iface == ATSPIAccessibleIface && prop == "Name" {
+					if string(call.Path) == entryPath {
+						return []any{dbus.MakeVariant("Search")}, nil
+					}
+					if string(call.Path) == rowPath {
+						return []any{dbus.MakeVariant("Alpha")}, nil
+					}
+				}
+				if iface == ATSPIAccessibleIface && prop == "Description" {
+					return []any{dbus.MakeVariant("")}, nil
+				}
+				if iface == ATSPIAccessibleIface && prop == "ChildCount" {
+					return []any{dbus.MakeVariant(int32(0))}, nil
+				}
+				if iface == ATSPIAccessibleIface && prop == "Parent" {
+					return []any{[]any{bus, dbus.ObjectPath(appPath)}}, nil
+				}
+			}
+			return nil, dbus.Error{Name: "org.freedesktop.DBus.Error.UnknownProperty"}
+		case ATSPIAccessibleGetInterfaces:
+			return []any{[]string{ATSPIAccessibleIface, ATSPIComponentIface, ATSPITextIface, ATSPIActionIface}}, nil
+		case ATSPIAccessibleGetAttributes:
+			return []any{map[string]string{}}, nil
+		case ATSPIAccessibleGetRole:
+			if string(call.Path) == entryPath {
+				return []any{uint32(ATSPIRoleEntry)}, nil
+			}
+			return []any{uint32(ATSPIRoleTableCell)}, nil
+		case ATSPIAccessibleGetRoleName:
+			if string(call.Path) == entryPath {
+				return []any{"entry"}, nil
+			}
+			return []any{"table cell"}, nil
+		case ATSPIAccessibleGetState:
+			if string(call.Path) == entryPath {
+				return []any{encodeTestStateWords(
+					ATSPIStateVisible,
+					ATSPIStateShowing,
+					ATSPIStateSensitive,
+					ATSPIStateFocused,
+					ATSPIStateEditable,
+					ATSPIStateSingleLine,
+					ATSPIStateSupportsAutocompletion,
+					ATSPIStateHasPopup,
+				)}, nil
+			}
+			return []any{encodeTestStateWords(
+				ATSPIStateVisible,
+				ATSPIStateShowing,
+				ATSPIStateSensitive,
+				ATSPIStateSelected,
+			)}, nil
+		}
+		return nil, dbus.Error{Name: "org.freedesktop.DBus.Error.UnknownMethod"}
+	})
+
+	signals := make(chan *dbus.Signal, 8)
+	adapter := NewGoAdapter(GoAdapterConfig{
+		Transport: GoBackendTransport{
+			Shared:  caller,
+			Signals: signals,
+		},
+		EventTypes: []string{},
+	})
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if err := adapter.Start(ctx); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	defer func() {
+		_ = adapter.Stop(ctx)
+		waitForGoroutinesAtMost(t, baseline, 0)
+	}()
+
+	// 1. Live focus: event on uncached entry.
+	signals <- atspiEventSignal(bus, entryPath, ATSPIEventInterfaceBase+"Focus", "Focus", "", 0, int32(0))
+	focusEv := waitForEvent(t, adapter.Events(), 2*time.Second)
+	if focusEv.Source.Name != "Search" || focusEv.Source.Role != "entry" || !focusEv.Source.Focused ||
+		focusEv.Source.ApplicationName != "ProbeApp" || focusEv.Source.ToolkitName != "GTK" {
+		t.Fatalf("focus: enriched source = %+v", focusEv.Source)
+	}
+	if !focusEv.Source.Editable || !focusEv.Source.Autocomplete || !focusEv.Source.HasPopup ||
+		!focusEv.Source.Visible || !focusEv.Source.Showing || !focusEv.Source.Sensitive || !focusEv.Source.SensitiveKnown {
+		t.Fatalf("focus: missing enriched state flags: %+v", focusEv.Source)
+	}
+
+	// 2. Live state-changed:focused on uncached entry.
+	signals <- atspiEventSignal(bus, entryPath, ATSPIEventInterfaceBase+"Object", "StateChanged", "focused", 1, int32(0))
+	focusedEv := waitForEvent(t, adapter.Events(), 2*time.Second)
+	if focusedEv.Source.Name != "Search" || focusedEv.Source.Role != "entry" || !focusedEv.Source.Focused ||
+		focusedEv.Source.ApplicationName != "ProbeApp" {
+		t.Fatalf("state-changed:focused enriched source = %+v", focusedEv.Source)
+	}
+
+	// 3. Live state-changed:selected on uncached table cell.
+	signals <- atspiEventSignal(bus, rowPath, ATSPIEventInterfaceBase+"Object", "StateChanged", "selected", 1, int32(0))
+	selEv := waitForEvent(t, adapter.Events(), 2*time.Second)
+	if selEv.Source.Name != "Alpha" || selEv.Source.Role != "table cell" || !selEv.Source.Selected ||
+		selEv.Source.ApplicationName != "ProbeApp" {
+		t.Fatalf("state-changed:selected enriched source = %+v", selEv.Source)
+	}
+
+	if sawChildren.Load() || sawExtents.Load() || sawText.Load() {
+		t.Fatalf("enrichment violated bounded FetchNode opts: children=%v extents=%v text=%v",
+			sawChildren.Load(), sawExtents.Load(), sawText.Load())
+	}
+	_ = sawActions.Load()
+}
+
+func TestGoAdapterEnrichSkipsCachedIgnoredHungAndSecure(t *testing.T) {
+	baseline := runtime.NumGoroutine()
+	bus := ":1.skip"
+	cachedID := ObjectID{BusName: bus, Path: "/org/a11y/atspi/accessible/cached"}
+	missID := ObjectID{BusName: bus, Path: "/org/a11y/atspi/accessible/miss"}
+	pwID := ObjectID{BusName: bus, Path: "/org/a11y/atspi/accessible/pw"}
+
+	var calls atomic.Int32
+	caller := makeFakeATSPICaller(func(ctx context.Context, call DBusCall) ([]any, error) {
+		if vals, err, ok := handleRegistryAndMatch(call); ok {
+			return vals, err
+		}
+		calls.Add(1)
+		return nil, dbus.Error{Name: "org.freedesktop.DBus.Error.UnknownMethod"}
+	})
+
+	adapter := NewGoAdapter(GoAdapterConfig{
+		Transport: GoBackendTransport{
+			Shared:  caller,
+			Signals: make(chan *dbus.Signal, 4),
+		},
+		EventTypes: []string{},
+	})
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if err := adapter.Start(ctx); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	defer func() {
+		_ = adapter.Stop(ctx)
+		waitForGoroutinesAtMost(t, baseline, 0)
+	}()
+
+	tree, err := NewAccessibleTree(cachedID, []TreeNode{
+		{
+			Snapshot: Snapshot{
+				BusName:         cachedID.BusName,
+				Path:            cachedID.Path,
+				Role:            "push button",
+				Name:            "OK",
+				ApplicationName: "CachedApp",
+			},
+			Children: []ObjectID{pwID},
+		},
+		{
+			Snapshot: Snapshot{
+				BusName:         pwID.BusName,
+				Path:            pwID.Path,
+				Role:            "password text",
+				Name:            "Password",
+				ApplicationName: "CachedApp",
+				Text:            "super-secret",
+				ValueText:       "super-secret",
+				SelectionText:   "secret",
+				BrailleLine:     "super-secret",
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewAccessibleTree: %v", err)
+	}
+	adapter.stateMu.Lock()
+	adapter.tree = tree
+	adapter.stateMu.Unlock()
+
+	// 1. Cached node uses fast path (0 D-Bus calls).
+	ev := NewEvent(FocusedStateEvent, Snapshot{BusName: cachedID.BusName, Path: cachedID.Path})
+	ev.Detail1 = 1
+	adapter.enrichEvent(ATSPIEvent{Type: FocusedStateEvent, Detail1: 1, Source: ATSPIObjectReference{BusName: cachedID.BusName, Path: dbus.ObjectPath(cachedID.Path)}}, &ev)
+	if calls.Load() != 0 || ev.Source.Name != "OK" || ev.Source.Role != "push button" || !ev.Source.Focused || ev.Source.ApplicationName != "CachedApp" {
+		t.Fatalf("cached enrich: calls=%d source=%+v", calls.Load(), ev.Source)
+	}
+
+	// 2. Password text is always redacted when enriching.
+	pwEv := NewEvent(FocusEvent, Snapshot{BusName: pwID.BusName, Path: pwID.Path})
+	adapter.enrichEvent(ATSPIEvent{Type: FocusEvent, Source: ATSPIObjectReference{BusName: pwID.BusName, Path: dbus.ObjectPath(pwID.Path)}}, &pwEv)
+	if calls.Load() != 0 || pwEv.Source.Role != "password text" ||
+		pwEv.Source.Text != "" || pwEv.Source.ValueText != "" || pwEv.Source.SelectionText != "" || pwEv.Source.BrailleLine != "" {
+		t.Fatalf("password enrich leaked text: calls=%d source=%+v", calls.Load(), pwEv.Source)
+	}
+
+	// 3. Non-semantic property-change events never hit D-Bus.
+	for _, propType := range []string{
+		"object:property-change:widget",
+		"object:property-change:renderer",
+		"object:property-change:accessible-parent",
+	} {
+		ignEv := NewEvent(propType, Snapshot{BusName: missID.BusName, Path: missID.Path})
+		adapter.enrichEvent(ATSPIEvent{Type: propType, Source: ATSPIObjectReference{BusName: missID.BusName, Path: dbus.ObjectPath(missID.Path)}}, &ignEv)
+	}
+	if calls.Load() != 0 {
+		t.Fatalf("ignored property-change events issued %d D-Bus calls", calls.Load())
+	}
+
+	// 4. Hung provider never hits D-Bus.
+	run := adapter.currentRun()
+	run.registry.MarkProviderHung(bus, time.Now())
+	hungEv := NewEvent(FocusEvent, Snapshot{BusName: missID.BusName, Path: missID.Path})
+	adapter.enrichEvent(ATSPIEvent{Type: FocusEvent, Source: ATSPIObjectReference{BusName: missID.BusName, Path: dbus.ObjectPath(missID.Path)}}, &hungEv)
+	if calls.Load() != 0 {
+		t.Fatalf("hung provider enrichment issued %d D-Bus calls", calls.Load())
+	}
+	run.registry.MarkProviderHung(bus, time.Now().Add(-providerHungCooldown-time.Second))
+
+	// 5. Secure input active skips enrichment completely.
+	adapter.SetSecureInputActive(true)
+	secEv := NewEvent(FocusEvent, Snapshot{BusName: missID.BusName, Path: missID.Path})
+	adapter.enrichEvent(ATSPIEvent{Type: FocusEvent, Source: ATSPIObjectReference{BusName: missID.BusName, Path: dbus.ObjectPath(missID.Path)}}, &secEv)
+	if calls.Load() != 0 || secEv.Source.Role != "" {
+		t.Fatalf("secure-input enrichment issued %d D-Bus calls, role=%q", calls.Load(), secEv.Source.Role)
+	}
+}
+
+func TestGoAdapterEnrichCachedListTableRedirect(t *testing.T) {
+	baseline := runtime.NumGoroutine()
+	bus := ":1.gtktable"
+	appID := ObjectID{BusName: bus, Path: "/org/a11y/atspi/accessible/root"}
+	winID := ObjectID{BusName: bus, Path: "/org/a11y/atspi/accessible/window"}
+	listID := ObjectID{BusName: bus, Path: "/org/a11y/atspi/accessible/list"}
+	cell00 := ObjectID{BusName: bus, Path: "/org/a11y/atspi/accessible/cell00"}
+	cell01 := ObjectID{BusName: bus, Path: "/org/a11y/atspi/accessible/cell01"}
+	cell10 := ObjectID{BusName: bus, Path: "/org/a11y/atspi/accessible/cell10"}
+	cell11 := ObjectID{BusName: bus, Path: "/org/a11y/atspi/accessible/cell11"}
+
+	var selectedRow atomic.Int32
+	selectedRow.Store(0)
+
+	caller := makeFakeATSPICaller(func(ctx context.Context, call DBusCall) ([]any, error) {
+		if vals, err, ok := handleRegistryAndMatch(call); ok {
+			return vals, err
+		}
+		path := string(call.Path)
+		switch call.Method {
+		case ATSPIApplicationBusAddress:
+			return nil, dbus.Error{Name: "org.freedesktop.DBus.Error.UnknownMethod"}
+		case ATSPIAccessibleGetApplication:
+			return []any{[]any{bus, dbus.ObjectPath(appID.Path)}}, nil
+		case ATSPIAccessibleGetAttributes:
+			return []any{map[string]string{}}, nil
+		case ATSPIAccessibleGetInterfaces:
+			if path == listID.Path {
+				return []any{[]string{ATSPIAccessibleIface, ATSPIComponentIface, ATSPISelectionIface, ATSPITableIface}}, nil
+			}
+			return []any{[]string{ATSPIAccessibleIface, ATSPIComponentIface, ATSPITableCellIface}}, nil
+		case ATSPIAccessibleGetRole:
+			if path == listID.Path {
+				return []any{uint32(ATSPIRoleList)}, nil
+			}
+			return []any{uint32(ATSPIRoleTableCell)}, nil
+		case ATSPIAccessibleGetRoleName:
+			if path == listID.Path {
+				return []any{"list"}, nil
+			}
+			return []any{"table cell"}, nil
+		case ATSPIAccessibleGetState:
+			if path == listID.Path {
+				return []any{encodeTestStateWords(ATSPIStateVisible, ATSPIStateShowing, ATSPIStateSensitive, ATSPIStateFocusable, ATSPIStateFocused)}, nil
+			}
+			return []any{encodeTestStateWords(ATSPIStateVisible, ATSPIStateShowing, ATSPIStateSensitive, ATSPIStateSelected)}, nil
+		case ATSPITableGetSelectedRows:
+			return []any{[]int32{selectedRow.Load()}}, nil
+		case atspiSelectionGetSelectedChild:
+			if selectedRow.Load() == 1 {
+				return []any{[]any{bus, dbus.ObjectPath(cell10.Path)}}, nil
+			}
+			return []any{[]any{bus, dbus.ObjectPath(cell00.Path)}}, nil
+		case ATSPITableGetAccessibleAt:
+			if len(call.Args) == 2 {
+				row, _ := call.Args[0].(int32)
+				col, _ := call.Args[1].(int32)
+				var target string
+				switch {
+				case row == 0 && col == 0:
+					target = cell00.Path
+				case row == 0 && col == 1:
+					target = cell01.Path
+				case row == 1 && col == 0:
+					target = cell10.Path
+				case row == 1 && col == 1:
+					target = cell11.Path
+				}
+				if target != "" {
+					return []any{[]any{bus, dbus.ObjectPath(target)}}, nil
+				}
+			}
+		case atspiTableCellRowColSpanMeth:
+			row := int32(0)
+			if path == cell10.Path || path == cell11.Path {
+				row = 1
+			}
+			col := int32(0)
+			if path == cell01.Path || path == cell11.Path {
+				col = 1
+			}
+			return []any{row, col, int32(1), int32(1)}, nil
+		case dbusPropertiesGetMethod:
+			if len(call.Args) == 2 {
+				iface, _ := call.Args[0].(string)
+				prop, _ := call.Args[1].(string)
+				switch {
+				case iface == ATSPIApplicationIface && prop == "ToolkitName":
+					return []any{dbus.MakeVariant("GTK")}, nil
+				case iface == ATSPIAccessibleIface && path == appID.Path && prop == "Name":
+					return []any{dbus.MakeVariant("ProbeApp")}, nil
+				case iface == ATSPIAccessibleIface && path == listID.Path && prop == "Name":
+					return []any{dbus.MakeVariant("Probe items")}, nil
+				case iface == ATSPIAccessibleIface && prop == "Name":
+					switch path {
+					case cell00.Path:
+						return []any{dbus.MakeVariant("Alpha")}, nil
+					case cell01.Path:
+						return []any{dbus.MakeVariant("Document")}, nil
+					case cell10.Path:
+						return []any{dbus.MakeVariant("Beta")}, nil
+					case cell11.Path:
+						return []any{dbus.MakeVariant("Shortcut")}, nil
+					}
+				case iface == ATSPIAccessibleIface && prop == "Description":
+					return []any{dbus.MakeVariant("")}, nil
+				case iface == ATSPIAccessibleIface && prop == "ChildCount":
+					if path == listID.Path {
+						return []any{dbus.MakeVariant(int32(4))}, nil
+					}
+					return []any{dbus.MakeVariant(int32(0))}, nil
+				case iface == ATSPIAccessibleIface && prop == "Parent":
+					return []any{[]any{bus, dbus.ObjectPath(listID.Path)}}, nil
+				case iface == ATSPITableIface && prop == "NRows":
+					return []any{dbus.MakeVariant(int32(2))}, nil
+				case iface == ATSPITableIface && prop == "NColumns":
+					return []any{dbus.MakeVariant(int32(2))}, nil
+				case iface == ATSPITableCellIface && prop == "Table":
+					return []any{dbus.MakeVariant([]any{bus, dbus.ObjectPath(listID.Path)})}, nil
+				}
+			}
+			return nil, dbus.Error{Name: "org.freedesktop.DBus.Error.UnknownProperty"}
+		}
+		return nil, dbus.Error{Name: "org.freedesktop.DBus.Error.UnknownMethod"}
+	})
+
+	signals := make(chan *dbus.Signal, 8)
+	adapter := NewGoAdapter(GoAdapterConfig{
+		Transport: GoBackendTransport{
+			Shared:  caller,
+			Signals: signals,
+		},
+		EventTypes: []string{},
+	})
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if err := adapter.Start(ctx); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	defer func() {
+		_ = adapter.Stop(ctx)
+		waitForGoroutinesAtMost(t, baseline, 0)
+	}()
+
+	// Install a cached tree matching CaptureDesktop on a GTK list-table.
+	tree, err := NewAccessibleTree(winID, []TreeNode{
+		{
+			Snapshot: Snapshot{BusName: winID.BusName, Path: winID.Path, Role: "frame", Name: "Table presentation probe"},
+			Children: []ObjectID{listID},
+		},
+		{
+			Snapshot: Snapshot{
+				BusName:         listID.BusName,
+				Path:            listID.Path,
+				Role:            "list",
+				Name:            "Probe items",
+				ToolkitName:     "GTK",
+				ChildCountKnown: true,
+				ChildCount:      4,
+				StatesKnown:     true,
+			},
+			Children: []ObjectID{cell00, cell01, cell10, cell11},
+		},
+		{Snapshot: Snapshot{BusName: cell00.BusName, Path: cell00.Path, Role: "table cell", Name: "Alpha"}},
+		{Snapshot: Snapshot{BusName: cell01.BusName, Path: cell01.Path, Role: "table cell", Name: "Document"}},
+		{Snapshot: Snapshot{BusName: cell10.BusName, Path: cell10.Path, Role: "table cell", Name: "Beta"}},
+		{Snapshot: Snapshot{BusName: cell11.BusName, Path: cell11.Path, Role: "table cell", Name: "Shortcut"}},
+	})
+	if err != nil {
+		t.Fatalf("NewAccessibleTree: %v", err)
+	}
+	adapter.stateMu.Lock()
+	adapter.tree = tree
+	adapter.stateMu.Unlock()
+
+	// Cached populated GTK list-table redirects focus and selection-changed to selected child.
+	signals <- atspiEventSignal(bus, listID.Path, ATSPIEventInterfaceBase+"Focus", "Focus", "", 0, int32(0))
+	focusEv := waitForEvent(t, adapter.Events(), 2*time.Second)
+	if focusEv.Source.Name != "Alpha" || focusEv.Source.TableName != "Probe items" ||
+		focusEv.Source.TableRowText != "Alpha, Document" || !focusEv.Source.GUITable {
+		t.Fatalf("cached list-table focus = %+v", focusEv.Source)
+	}
+
+	selectedRow.Store(1)
+	signals <- atspiEventSignal(bus, listID.Path, ATSPIEventInterfaceBase+"Object", "SelectionChanged", "", 0, int32(0))
+	selEv := waitForEvent(t, adapter.Events(), 2*time.Second)
+	if selEv.Source.Name != "Beta" || selEv.Source.TableName != "Probe items" ||
+		selEv.Source.TableRowText != "Beta, Shortcut" || !selEv.Source.GUITable {
+		t.Fatalf("cached list-table selection = %+v", selEv.Source)
+	}
 }

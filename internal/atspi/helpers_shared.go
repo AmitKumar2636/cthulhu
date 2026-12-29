@@ -15,6 +15,9 @@ func dialAccessibilityBus(ctx context.Context) (*dbus.Conn, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	sessionBus, err := dbus.ConnectSessionBus(dbus.WithContext(ctx))
 	if err != nil {
 		return nil, err
@@ -27,7 +30,40 @@ func dialAccessibilityBus(ctx context.Context) (*dbus.Conn, error) {
 	if address == "" {
 		return nil, errors.New("AT-SPI bus address is empty")
 	}
-	return dbus.Connect(address, dbus.WithContext(ctx))
+	return connectDBusWithSetupContext(ctx, address)
+}
+
+// connectDBusWithSetupContext connects to a message bus address using ctx only
+// to bound dial, authentication, and Hello. The returned connection stays open
+// after ctx is canceled until the caller closes it.
+func connectDBusWithSetupContext(ctx context.Context, address string) (*dbus.Conn, error) {
+	conn, err := DialP2P(ctx, address)
+	if err != nil {
+		return nil, err
+	}
+	helloDone := make(chan error, 1)
+	go func() {
+		helloDone <- conn.Hello()
+	}()
+	select {
+	case <-ctx.Done():
+		_ = conn.Close()
+		<-helloDone
+		return nil, ctx.Err()
+	case err := <-helloDone:
+		if err != nil {
+			_ = conn.Close()
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				return nil, errors.Join(ctxErr, err)
+			}
+			return nil, err
+		}
+	}
+	if err := ctx.Err(); err != nil {
+		_ = conn.Close()
+		return nil, err
+	}
+	return conn, nil
 }
 
 // IsEchoEditField requires positive editable metadata. Text roles alone also

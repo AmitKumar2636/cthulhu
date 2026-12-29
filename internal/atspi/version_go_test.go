@@ -234,6 +234,31 @@ func TestVersionQueryRegistryVersion(t *testing.T) {
 		}
 	})
 
+	t.Run("rejects UnknownMethod cleanly", func(t *testing.T) {
+		caller := &versionFakeCaller{
+			fn: func(context.Context, DBusCall) ([]any, error) {
+				return nil, dbus.Error{
+					Name: "org.freedesktop.DBus.Error.UnknownMethod",
+					Body: []any{"No such property 'Version'"},
+				}
+			},
+		}
+		if got, ok := queryRegistryVersion(context.Background(), caller); ok || got != "" {
+			t.Fatalf("queryRegistryVersion(UnknownMethod) = (%q, %v), want (\"\", false)", got, ok)
+		}
+	})
+
+	t.Run("rejects uint32 interface spec version", func(t *testing.T) {
+		caller := &versionFakeCaller{
+			fn: func(context.Context, DBusCall) ([]any, error) {
+				return []any{dbus.MakeVariant(uint32(2))}, nil
+			},
+		}
+		if got, ok := queryRegistryVersion(context.Background(), caller); ok || got != "" {
+			t.Fatalf("queryRegistryVersion(uint32) = (%q, %v), want (\"\", false)", got, ok)
+		}
+	})
+
 	t.Run("rejects non-string value", func(t *testing.T) {
 		caller := &versionFakeCaller{
 			fn: func(context.Context, DBusCall) ([]any, error) {

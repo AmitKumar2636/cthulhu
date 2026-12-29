@@ -701,7 +701,7 @@ func TestCachePrivateBusSignals(t *testing.T) {
 		Name:          "Document",
 		Role:          ATSPIRoleDocumentFrame,
 		Description:   "",
-		States:        []uint32{ATSPIStateShowing, ATSPIStateVisible},
+		States:        encodeTestStateWords(ATSPIStateShowing, ATSPIStateVisible),
 	}
 	if err := service.Emit(dbus.ObjectPath(CachePath), CacheInterface+".AddAccessible", wireItem); err != nil {
 		t.Fatal(err)

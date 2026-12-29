@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"time"
+	"unicode/utf8"
 )
 
 // ErrProviderGenerationChanged indicates that an AT-SPI provider's ownership
@@ -84,12 +85,24 @@ func NewGoTreeCapturer(fetcher GoNodeFetcher) *GoTreeCapturer {
 // GoSnapshotNodeFetcher adapts a *GoSnapshotFetcher to GoNodeFetcher for
 // GoTreeCapturer.
 type GoSnapshotNodeFetcher struct {
-	Fetcher *GoSnapshotFetcher
+	Fetcher    *GoSnapshotFetcher
+	TextClient *GoTextClient
 }
 
 // NewGoSnapshotNodeFetcher wraps fetcher as a GoNodeFetcher.
 func NewGoSnapshotNodeFetcher(fetcher *GoSnapshotFetcher) *GoSnapshotNodeFetcher {
 	return &GoSnapshotNodeFetcher{Fetcher: fetcher}
+}
+
+func (a *GoSnapshotNodeFetcher) textClient() *GoTextClient {
+	if a.TextClient != nil {
+		return a.TextClient
+	}
+	client := NewGoTextClient(a.Fetcher.Registry)
+	if a.Fetcher.CallTimeout > 0 {
+		client.CallTimeout = a.Fetcher.CallTimeout
+	}
+	return client
 }
 
 // ProviderGeneration returns the current ownership generation for busName.
@@ -117,10 +130,11 @@ func (a *GoSnapshotNodeFetcher) FetchNode(ctx context.Context, id ObjectID, opts
 		return GoNodeData{}, errors.New("AT-SPI Go snapshot fetcher is nil")
 	}
 	reviewOnly := !opts.Document && opts.ReviewBusName != ""
+	wantText := !opts.Document || opts.DocumentText
 	snapOpts := GoSnapshotOptions{
-		IncludeBounds:           reviewOnly,
+		IncludeBounds:           wantText,
 		IncludeDocumentMetadata: opts.Document,
-		IncludeText:             !opts.Document || opts.DocumentText,
+		IncludeText:             wantText,
 	}
 	res, err := a.Fetcher.FetchNode(ctx, id, snapOpts)
 	snap := res.Snapshot
@@ -150,7 +164,156 @@ func (a *GoSnapshotNodeFetcher) FetchNode(ctx context.Context, id ObjectID, opts
 		}
 		return data, err
 	}
+	if snapOpts.IncludeText && !snap.Defunct && snap.Role != "password text" && snap.CharacterCount > 0 &&
+		data.Geometry.BoundsKnown && data.Geometry.Bounds.Valid() &&
+		(!reviewOnly || (data.Geometry.VisibilityKnown && data.Geometry.Visible && data.Geometry.Showing)) {
+		data.Text = a.captureNodeVisibleText(ctx, id, snap, data.Geometry.Bounds)
+		if ctx.Err() != nil {
+			return data, ctx.Err()
+		}
+	}
 	return data, nil
+}
+
+func (a *GoSnapshotNodeFetcher) captureNodeVisibleText(ctx context.Context, id ObjectID, snap Snapshot, clip Rectangle) VisibleText {
+	if err := ctx.Err(); err != nil {
+		return VisibleText{}
+	}
+	client := a.textClient()
+	source := goReviewText{
+		client:      client,
+		id:          id,
+		terminal:    snap.Role == "terminal",
+		knownCount:  snap.CharacterCount,
+		boundsCache: make(map[[2]int]Rectangle),
+	}
+	result, err := captureVisibleText(ctx, source, clip)
+	if err != nil {
+		if ctx.Err() != nil {
+			return VisibleText{}
+		}
+		return VisibleText{Limited: true, Issue: TextProviderFailure}
+	}
+	if result.Known && ctx.Err() == nil {
+		if offset, caretErr := client.GetCaretOffset(ctx, id); caretErr == nil && offset >= 0 {
+			result.CaretKnown = true
+			result.CaretOffset = offset
+		}
+	}
+	return result
+}
+
+type goReviewText struct {
+	client      *GoTextClient
+	id          ObjectID
+	terminal    bool
+	knownCount  int
+	boundsCache map[[2]int]Rectangle
+}
+
+func (source goReviewText) count(ctx context.Context) (int, error) {
+	if err := ctx.Err(); err != nil {
+		return 0, err
+	}
+	count := source.knownCount
+	if source.terminal && count > 0 {
+		return terminalCharacterCount(ctx, count, source.characterExists)
+	}
+	return count, ctx.Err()
+}
+
+func (source goReviewText) characterExists(ctx context.Context, offset int) (bool, error) {
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
+	value, err := source.client.GetText(ctx, source.id, offset, offset+1)
+	if err != nil {
+		return false, err
+	}
+	if !utf8.ValidString(value) || utf8.RuneCountInString(value) > 1 {
+		return false, errors.New("invalid terminal review character")
+	}
+	return len(value) != 0, ctx.Err()
+}
+
+func (source goReviewText) line(ctx context.Context, offset int) (TextRange, error) {
+	if err := ctx.Err(); err != nil {
+		return TextRange{}, err
+	}
+	rng, err := source.client.GetStringAtOffset(ctx, source.id, offset, ATSPITextGranularityLine)
+	if err != nil {
+		return TextRange{}, err
+	}
+	if rng.End-rng.Start > maxReviewLineCharacters {
+		return TextRange{}, errReviewLineTooLong
+	}
+	return TextRange{Start: int(rng.Start), End: int(rng.End), Text: rng.Text}, ctx.Err()
+}
+
+func (source goReviewText) viewport(ctx context.Context, start, end int, clip Rectangle) ([]TextRange, error) {
+	return pointReviewViewport(ctx, source, start, end, clip)
+}
+
+func (source goReviewText) offsetAtPoint(ctx context.Context, x, y int32) (int, error) {
+	if err := ctx.Err(); err != nil {
+		return 0, err
+	}
+	values, err := source.client.call(ctx, source.id, ATSPITextGetOffsetAtPoint, x, y, ATSPICoordScreen)
+	if err != nil {
+		return 0, err
+	}
+	offset, err := goTextDecodeInt32Reply(values, "offset at point")
+	if err != nil {
+		return 0, err
+	}
+	return int(offset), ctx.Err()
+}
+
+func (source goReviewText) textSpan(ctx context.Context, start, end int) (string, error) {
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
+	if end <= start || end-start > maxReviewBoundsCharacters {
+		return "", errors.New("invalid review span request")
+	}
+	value, err := source.client.GetText(ctx, source.id, start, end)
+	if err != nil {
+		return "", err
+	}
+	if !utf8.ValidString(value) || utf8.RuneCountInString(value) != end-start {
+		return "", errors.New("invalid review span offsets or content")
+	}
+	return value, ctx.Err()
+}
+
+func (source goReviewText) bounds(ctx context.Context, start, end int) (Rectangle, error) {
+	rect, err := boundedReviewBounds(ctx, start, end, source.rangeBounds)
+	if err != nil {
+		return Rectangle{}, err
+	}
+	return rect, ctx.Err()
+}
+
+func (source goReviewText) rangeBounds(ctx context.Context, start, end int) (Rectangle, error) {
+	if err := ctx.Err(); err != nil {
+		return Rectangle{}, err
+	}
+	key := [2]int{start, end}
+	if bounds, known := source.boundsCache[key]; known {
+		return bounds, nil
+	}
+	rect, err := source.client.GetRangeExtents(ctx, source.id, start, end, ATSPICoordScreen)
+	if err != nil {
+		return Rectangle{}, err
+	}
+	out := rect.Rectangle()
+	if err := ctx.Err(); err != nil {
+		return Rectangle{}, err
+	}
+	if source.boundsCache != nil {
+		source.boundsCache[key] = out
+	}
+	return out, nil
 }
 
 // CachedNodesFromTree copies tree entries and their invalidation/trimmed flags
